@@ -289,6 +289,7 @@ impl AgentTurnExecutionPort for NoopTurnPort {
             conversation_id: request.conversation_id,
             turn_id: "turn-test".into(),
             status: AgentTurnStatus::Completed,
+            error_code: None,
             runtime: None,
         })
     }
@@ -317,6 +318,7 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
             conversation_id: request.conversation_id,
             turn_id: "turn-recorded".into(),
             status: AgentTurnStatus::Completed,
+            error_code: None,
             runtime: None,
         })
     }
@@ -3212,7 +3214,7 @@ async fn create_team_without_workspace_uses_leader_auto_workspace_for_all_initia
     let got = svc.get_team("user1", &created.id).await.unwrap();
     assert!(!got.workspace.trim().is_empty(), "teams.workspace must be set");
     assert!(
-        got.workspace.contains("/conversations/acp-temp-"),
+        slash_path(&got.workspace).contains("/conversations/acp-temp-"),
         "unexpected auto workspace: {}",
         got.workspace
     );
@@ -5679,8 +5681,7 @@ async fn add_agent_uses_team_temp_workspace_when_team_and_leader_workspaces_are_
 
     let got = svc.get_team("user1", &created.id).await.unwrap();
     assert!(
-        got.workspace
-            .contains(&format!("/conversations/team-temp-{}", created.id)),
+        slash_path(&got.workspace).contains(&format!("/conversations/team-temp-{}", created.id)),
         "unexpected team temp workspace: {}",
         got.workspace
     );
@@ -5794,10 +5795,7 @@ async fn add_agent_continues_when_team_temp_leader_patch_fails() {
         .unwrap();
 
     let got = svc.get_team("user1", &created.id).await.unwrap();
-    assert!(
-        got.workspace
-            .contains(&format!("/conversations/team-temp-{}", created.id))
-    );
+    assert!(slash_path(&got.workspace).contains(&format!("/conversations/team-temp-{}", created.id)));
     let added_extra = conv_repo.get_extra(&added.conversation_id).unwrap();
     assert_eq!(
         added_extra.get("workspace").and_then(serde_json::Value::as_str),
@@ -8913,4 +8911,9 @@ async fn activity_rejects_other_user() {
         .await
         .unwrap_err();
     assert!(matches!(err, TeamError::TeamNotFound(_)));
+}
+
+/// Normalizes Windows separators so path assertions hold on every platform.
+fn slash_path(path: &str) -> String {
+    path.replace('\\', "/")
 }

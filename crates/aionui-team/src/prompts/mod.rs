@@ -13,7 +13,50 @@ This team was created read-only. You and every teammate may read and search the 
 but editing or writing files and running shell commands are not allowed. Do not plan or assign \
 work that changes files or runs commands: report findings and proposed changes as text instead.";
 
-use crate::types::{MailboxMessage, MailboxMessageType, TeamAgent, TeamTask};
+/// Added for the leader: an agy teammate's commands are refused, and a real agy
+/// 1.6.1 teammate turn listed folders only through commands (seen in AionUi's
+/// tool cards), so it depends on the leader for the paths.
+const READ_ONLY_LEAD_AGY_HINT: &str = "A teammate running on Antigravity (Gemini) can read a file \
+but may be unable to list or search folders here. When you give it work, include the exact full path \
+of every file it should read, and send it any path it asks for.";
+
+/// The read-only notice for one member.
+///
+/// An agy member reaches its team through a shell command, so the plain notice
+/// would forbid its own report. Its permission gate lets exactly one command
+/// through (verified: `aionui-session`, `antigravity/team_command.rs`), and only
+/// in this shape, so the shape is spelled out here. On Windows the JSON is piped
+/// because PowerShell 5.1 strips the quotes of a `--json` argument.
+pub fn read_only_team_notice(role: TeammateRole, backend: &str, transport: TeamToolTransport) -> String {
+    let notice = match role {
+        TeammateRole::Lead => format!("{READ_ONLY_TEAM_NOTICE}\n\n{READ_ONLY_LEAD_AGY_HINT}"),
+        TeammateRole::Teammate => READ_ONLY_TEAM_NOTICE.to_owned(),
+    };
+    if backend != "antigravity" || transport != TeamToolTransport::CliAssumed {
+        return notice;
+    }
+    let (command, apostrophe) = if cfg!(windows) {
+        (
+            r#"$OutputEncoding = [System.Text.UTF8Encoding]::new($false); '{"to":"<slot_id>","message":"<text>"}' | & $env:AIONUI_HELPER_BIN team send-message"#,
+            "''",
+        )
+    } else {
+        (
+            r#""$AIONUI_HELPER_BIN" team send-message --json '{"to":"<slot_id>","message":"<text>"}'"#,
+            r"'\''",
+        )
+    };
+    format!(
+        "{notice}\n\n\
+One command is allowed: sending a message to your team. Run it exactly in this form, on a single line, \
+with nothing before or after it:\n\n{command}\n\n\
+Inside the JSON, write a line break as \\n and an apostrophe as {apostrophe}. Every other command is refused, \
+including the other Team CLI commands, scripts, temporary files and folder listings: do not try them. \
+If you need a file whose path you do not know, ask for it in a message to your team."
+    )
+}
+
+use crate::types::{MailboxMessage, MailboxMessageType, TeamAgent, TeamTask, TeammateRole};
 
 fn to_prompt_role(role: crate::types::TeammateRole) -> aionui_team_prompts::TeamPromptRole {
     match role {
@@ -159,7 +202,7 @@ pub fn build_wake_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{TaskStatus, TeammateRole};
+    use crate::types::TaskStatus;
 
     fn make_lead() -> TeamAgent {
         TeamAgent {
@@ -474,5 +517,39 @@ mod tests {
         let task = make_task("short", "Short ID Task", TaskStatus::Pending);
         let payload = build_wake_payload(&agent, &[task], &[], &roster(&["lead-1", "worker-1"]));
         assert!(payload.contains("short…"));
+    }
+
+    #[test]
+    fn only_a_cli_agy_member_is_told_how_to_report_in_a_read_only_team() {
+        let agy = read_only_team_notice(TeammateRole::Teammate, "antigravity", TeamToolTransport::CliAssumed);
+        assert!(agy.starts_with(READ_ONLY_TEAM_NOTICE));
+        assert!(agy.contains("team send-message"), "{agy}");
+        assert!(agy.contains(r"a line break as \n"), "{agy}");
+        for (backend, transport) in [
+            ("antigravity", TeamToolTransport::Mcp),
+            ("claude", TeamToolTransport::Mcp),
+            ("opencode", TeamToolTransport::CliAssumed),
+        ] {
+            assert_eq!(
+                read_only_team_notice(TeammateRole::Teammate, backend, transport),
+                READ_ONLY_TEAM_NOTICE,
+                "{backend}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_leader_is_told_to_hand_out_file_paths() {
+        let hint = "include the exact full path";
+        let lead = read_only_team_notice(TeammateRole::Lead, "claude", TeamToolTransport::Mcp);
+        assert!(lead.starts_with(READ_ONLY_TEAM_NOTICE));
+        assert!(lead.contains(hint), "{lead}");
+        let agy_lead = read_only_team_notice(TeammateRole::Lead, "antigravity", TeamToolTransport::CliAssumed);
+        assert!(
+            agy_lead.contains(hint) && agy_lead.contains("team send-message"),
+            "{agy_lead}"
+        );
+        let teammate = read_only_team_notice(TeammateRole::Teammate, "antigravity", TeamToolTransport::CliAssumed);
+        assert!(!teammate.contains(hint), "{teammate}");
     }
 }

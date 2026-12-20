@@ -16,7 +16,9 @@ use crate::mcp::TeamMcpStdioConfig;
 use crate::ports::TeamConversationBindingLookup;
 use crate::ports::{TeamAssistantCatalogPort, TeamToolCapabilityPort};
 use crate::service::inherit_team_workspace;
-use crate::service::spawn_support::{agent_type_for_backend, cli_backend_metadata, team_session_mode_for_backend};
+use crate::service::spawn_support::{
+    agent_type_for_backend, cli_backend_metadata, inherited_team_mode_for_backend, team_session_mode_for_backend,
+};
 use crate::types::{Team, TeamAgent, TeammateRole};
 use crate::workspace::TeamWorkspaceResolver;
 
@@ -904,13 +906,14 @@ impl TeamAgentProvisioner {
         // one backend's mode id, and each member needs its own backend's
         // read-only mode. `set_session_mode` refuses read-only teams, so a
         // stored team mode can only come from a full-access team.
-        let team_mode = match permission_policy {
-            TeamPermissionPolicy::ReadOnly => None,
-            TeamPermissionPolicy::FullAccess => session_mode.map(str::trim).filter(|value| !value.is_empty()),
+        let session_mode = match permission_policy {
+            TeamPermissionPolicy::ReadOnly => {
+                team_session_mode_for_backend(backend, agent_type, cli_metadata, permission_policy)
+            }
+            TeamPermissionPolicy::FullAccess => {
+                inherited_team_mode_for_backend(session_mode, backend, agent_type, cli_metadata)
+            }
         };
-        let session_mode = team_mode
-            .map(str::to_owned)
-            .unwrap_or_else(|| team_session_mode_for_backend(backend, agent_type, cli_metadata, permission_policy));
         let mut extra = serde_json::json!({
             "teamId": team_id,
             "slot_id": slot_id,
@@ -1826,6 +1829,34 @@ mod tests {
         assert_eq!(*persisted_extra.lock().unwrap(), existing_extra);
     }
 
+    #[test]
+    fn new_team_members_inherit_full_auto_semantically_per_backend() {
+        let provisioner = test_provisioner(Arc::new(Mutex::new(Vec::new())));
+        let cases = [
+            ("codex", AgentType::Acp, "agent-full-access"),
+            ("claude", AgentType::Acp, "bypassPermissions"),
+            ("antigravity", AgentType::Antigravity, "yolo"),
+        ];
+
+        for (backend, agent_type, expected_mode) in cases {
+            let extra = provisioner.build_team_extra(
+                "team-1",
+                "slot-1",
+                TeammateRole::Teammate,
+                backend,
+                "model",
+                None,
+                Some("/ws"),
+                agent_type,
+                None,
+                Some("full_auto"),
+                TeamPermissionPolicy::FullAccess,
+                None,
+            );
+            assert_eq!(extra["session_mode"], expected_mode, "backend={backend}");
+        }
+    }
+
     #[tokio::test]
     async fn build_team_extra_injects_explicit_mcp_selection() {
         let provisioner = test_provisioner(Arc::new(Mutex::new(Vec::new())));
@@ -1949,12 +1980,25 @@ mod tests {
         );
         assert_eq!(extra["session_mode"], "bypassPermissions");
         assert_eq!(extra["team_permission_policy"], "full_access");
-        let extra = extra_for(
-            &provisioner,
+
+        // A team mode is kept for a member whose backend advertises it, as
+        // every probed backend row does.
+        let mut metadata =
+            crate::service::spawn_support::tests::agent_metadata_row("claude", Some("bypassPermissions"));
+        metadata.available_modes = Some(r#"{"available_modes":[{"id":"default"},{"id":"acceptEdits"}]}"#.to_owned());
+        let extra = provisioner.build_team_extra(
+            "team-1",
+            "slot-1",
+            TeammateRole::Teammate,
             "claude",
+            "model",
+            None,
+            Some("/ws"),
             AgentType::Acp,
+            Some(&metadata),
             Some("acceptEdits"),
             TeamPermissionPolicy::FullAccess,
+            None,
         );
         assert_eq!(extra["session_mode"], "acceptEdits");
     }
