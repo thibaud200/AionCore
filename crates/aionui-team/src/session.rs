@@ -31,7 +31,9 @@ use crate::ports::{
     SlashCommandRecognition,
 };
 use crate::prompt_dump::{TeamPromptDumpConfig, TeamWakePromptDump, dump_team_wake_prompt};
-use crate::prompts::{build_lead_prompt_for_transport, build_teammate_prompt_for_transport, build_wake_payload};
+use crate::prompts::{
+    READ_ONLY_TEAM_NOTICE, build_lead_prompt_for_transport, build_teammate_prompt_for_transport, build_wake_payload,
+};
 use crate::provisioning::PersistSpawnedAgentRequest;
 use crate::scheduler::{TeammateManager, normalize_name};
 use crate::service::TeamSessionService;
@@ -458,7 +460,11 @@ impl TeamSession {
                                 build_teammate_prompt_for_transport(&agent, &self.team.name, &members, tool_transport)
                             }
                         };
-                        format!("{role_prompt}\n\n{wake_body}")
+                        if self.team.permission_policy.is_read_only() {
+                            format!("{role_prompt}\n\n{READ_ONLY_TEAM_NOTICE}\n\n{wake_body}")
+                        } else {
+                            format!("{role_prompt}\n\n{wake_body}")
+                        }
                     } else {
                         wake_body
                     };
@@ -1987,10 +1993,18 @@ impl TeamSession {
         user_id: &str,
         task_manager: &Arc<dyn IWorkerTaskManager>,
         kill_existing: bool,
+        permission_policy: aionui_api_types::TeamPermissionPolicy,
     ) -> Result<Option<String>, TeamError> {
         service
             .provisioner()
-            .attach_agent_process(user_id, agent, mcp_stdio_cfg, task_manager, kill_existing)
+            .attach_agent_process(
+                user_id,
+                agent,
+                mcp_stdio_cfg,
+                task_manager,
+                kill_existing,
+                permission_policy,
+            )
             .await
     }
 
@@ -2216,6 +2230,7 @@ async fn attach_member_runtime_inner(
         &user_id,
         &task_manager,
         kill_existing,
+        session.team.permission_policy,
     )
     .await;
     let mcp_fingerprint = attach_result.as_ref().ok().and_then(|value| value.clone());
@@ -2756,6 +2771,7 @@ mod tests {
             lead_agent_id: Some("lead-1".into()),
             created_at: 1000,
             updated_at: 1000,
+            permission_policy: aionui_api_types::TeamPermissionPolicy::FullAccess,
         }
     }
 

@@ -119,8 +119,18 @@ async fn create_team(
     token: &str,
     csrf: &str,
 ) -> serde_json::Value {
+    create_team_with_body(app, services, token, csrf, two_agent_body()).await
+}
+
+async fn create_team_with_body(
+    app: &mut axum::Router,
+    services: &aionui_app::AppServices,
+    token: &str,
+    csrf: &str,
+    body: Value,
+) -> serde_json::Value {
     ensure_default_team_assistant(app, services, token, csrf).await;
-    let req = json_with_token("POST", "/api/teams", two_agent_body(), token, csrf);
+    let req = json_with_token("POST", "/api/teams", body, token, csrf);
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
     let json = body_json(resp).await;
@@ -280,8 +290,31 @@ async fn tc3b_create_team_writes_legacy_extra_shape() {
     assert!(extra["slot_id"].as_str().is_some_and(|s| !s.is_empty()));
     assert_eq!(extra["role"], "lead");
     assert_eq!(extra["backend"], "claude");
-    assert_eq!(extra["session_mode"], "bypassPermissions");
+    // Created without a policy, so read-only: claude's `dontAsk`, never bypass.
+    assert_eq!(data["permission_policy"], "read_only");
+    assert_eq!(extra["team_permission_policy"], "read_only");
+    assert_eq!(extra["session_mode"], "dontAsk");
     assert_eq!(extra["current_model_id"], "claude");
+}
+
+#[tokio::test]
+async fn tc3b_full_access_team_keeps_the_full_auto_seed() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+
+    let mut body = two_agent_body();
+    body["permission_policy"] = json!("full_access");
+    let data = create_team_with_body(&mut app, &services, &token, &csrf, body).await;
+    let conversation_id = data["assistants"][0]["conversation_id"].as_str().unwrap();
+
+    let repo = aionui_db::SqliteConversationRepository::new(services.database.pool().clone());
+    let user_id = repo.owner_user_id(conversation_id).await.unwrap().unwrap();
+    let row = repo.get(&user_id, conversation_id).await.unwrap().unwrap();
+    let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap();
+
+    assert_eq!(data["permission_policy"], "full_access");
+    assert_eq!(extra["team_permission_policy"], "full_access");
+    assert_eq!(extra["session_mode"], "bypassPermissions");
 }
 
 #[tokio::test]

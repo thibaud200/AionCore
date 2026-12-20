@@ -63,8 +63,17 @@ pub(super) async fn build(
     // never reached this decision.
     let resolved_mode =
         crate::session_agent::resolved_session_mode(&config, build_context.session_snapshot.as_ref(), &meta);
-    let full_auto = is_full_auto(resolved_mode.as_deref(), yolo_mode_id(meta.yolo_id.as_deref()));
+    // A read-only team member is never full auto, and the hook is its only gate:
+    // agy always runs with `--dangerously-skip-permissions`, so without the hook
+    // it would edit and run commands freely. Refuse to start it instead.
+    let read_only = config.is_read_only_team_member();
+    let full_auto = !read_only && is_full_auto(resolved_mode.as_deref(), yolo_mode_id(meta.yolo_id.as_deref()));
     let hook_env = match deps.antigravity_hook_base_url.as_deref() {
+        None if read_only => {
+            return Err(AgentError::internal(
+                "antigravity: a read-only team member needs the permission hook, but no hook callback address is configured",
+            ));
+        }
         _ if full_auto => {
             tracing::info!(
                 conversation_id = %ctx.conversation_id,

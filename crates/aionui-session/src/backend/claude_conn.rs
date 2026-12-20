@@ -151,6 +151,14 @@ fn prepend_args(head: &[String], tail: &[String]) -> Vec<String> {
 /// claude's `--mcp-config` uses a MAP shape `{"mcpServers":{"<name>":{…}}}` (NOT the
 /// ACP array), so this builds its own JSON rather than reusing `acp_conn`'s array
 /// serializer. stdio → `{command,args,env:{k:v}}`; http/sse → `{type,url,headers:{…}}`.
+/// claude's built-in tools a read-only team member keeps: reading files and
+/// searching them, nothing that edits or executes. `Grep`/`Glob` are named
+/// explicitly because `--tools` would otherwise leave search to `Bash`, which
+/// is withheld (verified: `sdk.d.ts` 0.3.353 `tools`: "native builds may
+/// provide search via Bash find/grep instead of the dedicated Grep/Glob tools.
+/// List Grep/Glob here or in allowedTools to get them").
+const CLAUDE_READ_ONLY_TOOLS: [&str; 3] = ["Read", "Grep", "Glob"];
+
 pub(crate) fn build_claude_init_args(config: &SessionConfig) -> Vec<String> {
     let mut args = Vec::new();
 
@@ -169,6 +177,32 @@ pub(crate) fn build_claude_init_args(config: &SessionConfig) -> Vec<String> {
         args.push("--mcp-config".to_string());
         args.push(mcp_json);
         args.push("--strict-mcp-config".to_string());
+    }
+
+    // A read-only team member: only claude's read tools exist in the session
+    // (`--tools`), they and the team's own tools run without asking
+    // (`--allowedTools`), and `dontAsk` refuses everything else instead of
+    // prompting (verified: `claude --help` 2.1.287 and 2.1.353 list `--tools`,
+    // `--allowedTools` and `--permission-mode dontAsk`; `@anthropic-ai/claude-agent-sdk`
+    // 0.3.353 `sdk.d.ts`: `dontAsk` = "Don't prompt for permissions, deny if not
+    // pre-approved", `allowedTools` = "auto-allowed without prompting", `tools` =
+    // "the base set of available built-in tools"). Bypass is never made
+    // reachable, so an in-band mode switch cannot reopen writes either.
+    if config.read_only {
+        let read_tools = CLAUDE_READ_ONLY_TOOLS.join(",");
+        let allowed = CLAUDE_READ_ONLY_TOOLS
+            .iter()
+            .map(|tool| (*tool).to_owned())
+            .chain(config.pre_approved_tools.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(",");
+        args.push("--permission-mode".to_string());
+        args.push("dontAsk".to_string());
+        args.push("--tools".to_string());
+        args.push(read_tools);
+        args.push("--allowedTools".to_string());
+        args.push(allowed);
+        return args;
     }
 
     // SECURITY (fail-CLOSED): ALWAYS pass --permission-mode. Omitting it makes claude
@@ -3793,6 +3827,44 @@ mod tests {
         assert!(
             !args.iter().any(|a| a == "--strict-mcp-config"),
             "no --strict-mcp-config without --mcp-config"
+        );
+    }
+
+    /// A read-only team member only gets claude's read tools, runs them and the
+    /// pre-approved team tools without a prompt, and is refused everything else
+    /// (`dontAsk`). Bypass is NOT unlocked, so no in-band switch can reach it.
+    #[test]
+    fn build_claude_init_args_read_only_member_is_limited_to_read_tools() {
+        let config = SessionConfig {
+            mode: Some("bypassPermissions".into()),
+            read_only: true,
+            pre_approved_tools: vec!["mcp__aionui-team__team_send_message".into()],
+            ..Default::default()
+        };
+        let args = build_claude_init_args(&config);
+        let value_of = |flag: &str| -> Option<String> {
+            args.iter()
+                .position(|a| a == flag)
+                .and_then(|i| args.get(i + 1).cloned())
+        };
+        assert_eq!(
+            value_of("--permission-mode").as_deref(),
+            Some("dontAsk"),
+            "the persisted mode is ignored"
+        );
+        assert_eq!(value_of("--tools").as_deref(), Some("Read,Grep,Glob"));
+        assert_eq!(
+            value_of("--allowedTools").as_deref(),
+            Some("Read,Grep,Glob,mcp__aionui-team__team_send_message")
+        );
+        assert!(
+            !args.iter().any(|a| a == "--allow-dangerously-skip-permissions"),
+            "a read-only member must not be able to switch to bypass"
+        );
+        assert_eq!(
+            args.iter().filter(|a| *a == "--permission-mode").count(),
+            1,
+            "exactly one --permission-mode"
         );
     }
 

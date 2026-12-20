@@ -1778,6 +1778,12 @@ pub async fn build_antigravity_instance(
     } = inputs;
 
     let (spec, mode, model) = spec_mode_model(&conversation_id, backend_session_id, config, session_snapshot, metadata);
+    let read_only = config.is_read_only_team_member();
+    let mode = if read_only {
+        Some(AgentType::Antigravity.read_only_mode_id(Some("antigravity")).to_owned())
+    } else {
+        mode
+    };
 
     // Same MCP init surface and ordering as the claude/codex path: user servers
     // resolved from the repo, plus the inline snapshot, with the team
@@ -1836,6 +1842,12 @@ pub async fn build_antigravity_instance(
         // agy is layer 2, so this carries only the allow-list entries (one
         // `--add-dir` per enabled skill) and never a plugin flag.
         extra_args: skill_delivery.plan.extra_args.clone(),
+        read_only,
+        pre_approved_tools: if read_only {
+            read_only_pre_approved_tools("antigravity")
+        } else {
+            Vec::new()
+        },
         ..Default::default()
     };
     session_config.spawn_env = assemble_spawn_env(&metadata.env, runtime_env);
@@ -1908,6 +1920,14 @@ pub async fn build_session_instance(
     // snapshot-wins precedence). Extracted so it is unit-testable in isolation, the
     // exact sibling of clean-slate's `spec_and_config`.
     let (spec, mode, model) = spec_mode_model(&conversation_id, backend_session_id, config, session_snapshot, metadata);
+    // A read-only team member opens on its backend's read-only mode whatever was
+    // persisted: a mode switched in its own conversation must not outlive a rebuild.
+    let read_only = config.is_read_only_team_member();
+    let mode = if read_only {
+        Some(AgentType::Acp.read_only_mode_id(Some(backend_label)).to_owned())
+    } else {
+        mode
+    };
 
     // GAP #3 — MCP init surface: resolve user-configured servers to the neutral
     // spec (clean-slate resolve_session_init), fold in the inline snapshot, then
@@ -1986,6 +2006,12 @@ pub async fn build_session_instance(
         // flags first and appends these after, with no de-duplication, so the
         // repeated `--add-dir` survives intact (probe-verified).
         extra_args: skill_delivery.plan.extra_args.clone(),
+        read_only,
+        pre_approved_tools: if read_only {
+            read_only_pre_approved_tools(backend_label)
+        } else {
+            Vec::new()
+        },
         ..Default::default()
     };
 
@@ -2056,6 +2082,16 @@ pub async fn build_session_instance(
         if let Some(approval) = codex_approval_for_mode(session_config.mode.as_deref()) {
             tracing::info!(conv_id = %conversation_id, approval, "codex: approval policy resolved from requested mode");
             session_config.approval_policy = Some(approval.to_string());
+        }
+        // A read-only team member: read-only sandbox, and never ask — a refused
+        // write or command goes back to the model instead of waiting on a card
+        // nobody watches (verified: `codex --help` 0.179.0, `-a never`: "Never ask
+        // for user approval Execution failures are immediately returned to the
+        // model"; `-s read-only` is the sandbox for model-generated shell commands).
+        if session_config.read_only {
+            tracing::info!(conv_id = %conversation_id, "codex: read-only team member — read-only sandbox, never ask");
+            session_config.sandbox_mode = Some("read-only".to_owned());
+            session_config.approval_policy = Some("never".to_owned());
         }
     }
 
@@ -2548,6 +2584,25 @@ fn catalog_partial_from_caps(caps: &aionui_session::Capabilities) -> Option<aion
 /// skipped bare-mapping) and the legacy `yoloNoSandbox` alias stay recognized for
 /// robustness. Kept in lockstep with `codex_conn::codex_perm::{normalize_to_profile_id,
 /// profile_id_to_legacy_value}`.
+/// The team's own coordination tools, spelled the way `backend_label` names an
+/// MCP tool, for a read-only member to run without asking: claude
+/// `mcp__<server>__<tool>` (verified: `sdk.d.ts` 0.3.353, "Fully-qualified MCP
+/// tool name, e.g. mcp__server__tool_name"), agy `<server>/<tool>` (the name
+/// `AntigravityHookToolCall::display_name` gives an MCP call). Other backends
+/// need none here.
+fn read_only_pre_approved_tools(backend_label: &str) -> Vec<String> {
+    let names = aionui_api_types::team_tool_descriptors()
+        .into_iter()
+        .map(|descriptor| descriptor.name);
+    match backend_label {
+        "claude" => names
+            .map(|name| format!("mcp__{TEAM_MCP_SERVER_NAME}__{name}"))
+            .collect(),
+        "antigravity" => names.map(|name| format!("{TEAM_MCP_SERVER_NAME}/{name}")).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn codex_sandbox_for_mode(mode: Option<&str>) -> Option<&'static str> {
     match mode.map(str::trim) {
         // `agent-full-access` is the canonical codex full-access mode id since #608
@@ -5343,6 +5398,33 @@ mod build_mapping_tests {
             catalog_partial_from_caps(&empty).is_none(),
             "empty catalog projects nothing"
         );
+    }
+
+    /// The team tools a read-only member runs without asking, spelled the way each
+    /// backend names an MCP tool: claude `mcp__<server>__<tool>` (agent SDK
+    /// `sdk.d.ts`), agy `<server>/<tool>` (`AntigravityHookToolCall::display_name`).
+    /// Backends without a host-side allowlist get none.
+    #[test]
+    fn read_only_pre_approved_tools_use_each_backends_spelling() {
+        let claude = read_only_pre_approved_tools("claude");
+        let agy = read_only_pre_approved_tools("antigravity");
+        let count = aionui_api_types::team_tool_descriptors().len();
+        assert_eq!(claude.len(), count);
+        assert_eq!(agy.len(), count);
+        assert!(claude.contains(&format!("mcp__{TEAM_MCP_SERVER_NAME}__team_send_message")));
+        assert!(agy.contains(&format!("{TEAM_MCP_SERVER_NAME}/team_send_message")));
+        assert!(read_only_pre_approved_tools("codex").is_empty());
+        assert!(read_only_pre_approved_tools("opencode").is_empty());
+    }
+
+    #[test]
+    fn a_read_only_member_extra_is_recognised() {
+        let mut extra = aionui_api_types::AcpBuildExtra::default();
+        assert!(!extra.is_read_only_team_member());
+        extra.team_permission_policy = Some("full_access".into());
+        assert!(!extra.is_read_only_team_member());
+        extra.team_permission_policy = Some(" read_only ".into());
+        assert!(extra.is_read_only_team_member());
     }
 
     /// Full-access / yolo escalates the codex sandbox to `danger-full-access`;

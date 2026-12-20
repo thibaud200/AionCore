@@ -6,6 +6,13 @@ mod wake_summary;
 
 pub use aionui_team_prompts::AvailableAssistant;
 
+/// Appended to every member's role prompt in a read-only team, so the leader
+/// does not plan, and teammates do not attempt, work their mode will refuse.
+pub const READ_ONLY_TEAM_NOTICE: &str = "## Read-only team\n\
+This team was created read-only. You and every teammate may read and search the workspace, \
+but editing or writing files and running shell commands are not allowed. Do not plan or assign \
+work that changes files or runs commands: report findings and proposed changes as text instead.";
+
 use crate::types::{MailboxMessage, MailboxMessageType, TeamAgent, TeamTask};
 
 fn to_prompt_role(role: crate::types::TeammateRole) -> aionui_team_prompts::TeamPromptRole {

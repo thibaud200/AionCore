@@ -1,6 +1,8 @@
 use std::fmt;
 
-use aionui_api_types::{TeamAgentResponse, TeamContextResetAvailability, TeamContextResetCapability, TeamResponse};
+use aionui_api_types::{
+    TeamAgentResponse, TeamContextResetAvailability, TeamContextResetCapability, TeamPermissionPolicy, TeamResponse,
+};
 use aionui_common::TimestampMs;
 use serde::{Deserialize, Serialize};
 
@@ -161,6 +163,7 @@ pub struct Team {
     pub agents: Vec<TeamAgent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lead_agent_id: Option<String>,
+    pub permission_policy: TeamPermissionPolicy,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
 }
@@ -292,6 +295,7 @@ impl Team {
             workspace: row.workspace.clone(),
             agents,
             lead_agent_id: row.lead_agent_id.clone(),
+            permission_policy: TeamPermissionPolicy::from_stored(row.permission_policy.as_deref()),
             created_at: row.created_at,
             updated_at: row.updated_at,
         })
@@ -304,6 +308,7 @@ impl Team {
             workspace: self.workspace.clone(),
             assistants: self.agents.iter().map(|a| a.to_response()).collect(),
             leader_assistant_id: self.lead_agent_id.clone(),
+            permission_policy: self.permission_policy,
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
@@ -656,6 +661,7 @@ mod tests {
             updated_at: 2000,
             project_id: None,
             folder_id: None,
+            permission_policy: None,
         };
         let team = Team::from_row(&row).unwrap();
         assert_eq!(team.id, "t1");
@@ -685,6 +691,7 @@ mod tests {
             lead_agent_id: Some("s1".into()),
             created_at: 1000,
             updated_at: 2000,
+            permission_policy: aionui_api_types::TeamPermissionPolicy::FullAccess,
         };
         let resp = team.to_response();
         assert_eq!(resp.id, "t1");
@@ -712,6 +719,7 @@ mod tests {
             updated_at: 0,
             project_id: None,
             folder_id: None,
+            permission_policy: None,
         };
         assert!(Team::from_row(&row).is_err());
     }

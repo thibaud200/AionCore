@@ -4216,6 +4216,15 @@ impl SessionBackend for CodexSessionBackend {
                     "turn/steer rejected twice (active turn changed repeatedly)".into(),
                 ))
             }
+            // A read-only team member keeps the `:read-only` profile: re-applying it
+            // (the open-time reconcile does) is fine, moving off it is refused.
+            Command::SetMode { ref mode }
+                if self.wake.config.read_only && codex_perm::normalize_to_profile_id(mode) != ":read-only" =>
+            {
+                Err(BackendError::CommandNotSupported {
+                    command: "set_mode (read-only team member)",
+                })
+            }
             Command::SetMode { mode } => {
                 // F-4: SetMode is a between-turn config write that can arrive while
                 // the session is idle-suspended → wake first so it writes to a live
@@ -7490,6 +7499,50 @@ mod tests {
             !written.contains(r#""permissions":"danger-full-access""#),
             "must NOT strip the mandatory leading colon, got: {written}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_read_only_member_keeps_the_read_only_profile() {
+        // Moving a read-only team member off `:read-only` is refused before anything
+        // reaches codex; re-applying `:read-only` (the open-time reconcile does) is not.
+        let fake = fake_with_binding("th-6", None);
+        let captured = fake.captured_stdin();
+        let wake = CodexWakeRecipe {
+            spawner: None,
+            config: SessionConfig {
+                read_only: true,
+                ..Default::default()
+            },
+        };
+        let backend = CodexSessionBackend::spawn_with_wake(
+            "codex-1".into(),
+            Box::new(fake),
+            wake,
+            None,
+            Arc::new(TitleGen::new(false, Arc::new(NoTitleIo))),
+        )
+        .await;
+        for mode in ["yolo", ":danger-full-access", ":workspace", "auto"] {
+            let err = backend
+                .dispatch(Command::SetMode { mode: mode.into() })
+                .await
+                .expect_err("a read-only member cannot leave read-only");
+            assert!(
+                matches!(err, BackendError::CommandNotSupported { .. }),
+                "{mode}: {err:?}"
+            );
+        }
+        assert!(
+            !captured_str(&captured).await.contains("thread/settings/update"),
+            "a refused switch must not reach codex"
+        );
+        backend
+            .dispatch(Command::SetMode {
+                mode: "read-only".into(),
+            })
+            .await
+            .expect("re-applying read-only is accepted");
+        assert!(captured_str(&captured).await.contains(r#""permissions":":read-only""#));
     }
 
     #[tokio::test]
