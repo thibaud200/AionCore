@@ -567,7 +567,11 @@ fn thread_start_params(config: &SessionConfig) -> HandshakeParams {
     // NB: `config.model` is intentionally NOT written here — see the doc comment
     // above. It is applied post-discovery by `reconcile_codex_model` (validated).
     if !config.init.mcp_servers.is_empty() {
-        params["config"] = json!({ "mcp_servers": build_codex_mcp_servers(&config.init.mcp_servers) });
+        let mut mcp_servers = build_codex_mcp_servers(&config.init.mcp_servers);
+        if config.read_only {
+            pre_approve_codex_mcp_tools(&mut mcp_servers, &config.pre_approved_tools);
+        }
+        params["config"] = json!({ "mcp_servers": mcp_servers });
     }
     if let Some(preset) = &config.init.preset_context {
         params["developerInstructions"] = json!(preset);
@@ -657,6 +661,22 @@ fn build_codex_mcp_servers(servers: &[crate::backend::McpServerSpec]) -> Value {
         map.insert(s.name.clone(), entry);
     }
     Value::Object(map)
+}
+
+/// Let a read-only session run `tools` (`<server>/<tool>`) without asking. Its
+/// approval policy is `never`, under which codex refuses any MCP call that would
+/// need an approval: "MCP tool call requires approval, but approval policy is
+/// never" (live, codex-cli 0.179.0). `tools.<tool>.approval_mode = "approve"`
+/// lifts that for the named tool only: with one of a server's two tools named,
+/// the other was still refused, and the `read-only` sandbox still refused to
+/// create a file (live, 0.179.0). Names whose server is not in this session are
+/// skipped.
+fn pre_approve_codex_mcp_tools(mcp_servers: &mut Value, tools: &[String]) {
+    for (server, tool) in tools.iter().filter_map(|name| name.split_once('/')) {
+        if let Some(entry) = mcp_servers.get_mut(server) {
+            entry["tools"][tool] = json!({ "approval_mode": "approve" });
+        }
+    }
 }
 
 /// codex's declared capabilities (§C5.5). tier=Hook (app-server is a parsed
@@ -8129,6 +8149,51 @@ mod tests {
         // (replace) — see preset_context_rides_developer_instructions_not_base.
         assert_eq!(frame["params"]["developerInstructions"], "You are a helpful assistant.");
         assert!(frame["params"].get("baseInstructions").is_none());
+    }
+
+    /// A read-only member never asks, and codex refuses every MCP call that would
+    /// ask: the team's tools are approved one by one, on start, resume and fork.
+    #[test]
+    fn a_read_only_member_pre_approves_only_the_named_mcp_tools() {
+        use crate::backend::{McpServerSpec, McpTransport, SessionInit};
+        let server = |name: &str| McpServerSpec {
+            name: name.into(),
+            transport: McpTransport::Stdio {
+                command: "srv".into(),
+                args: vec![],
+                env: vec![],
+            },
+        };
+        let mut config = SessionConfig {
+            read_only: true,
+            pre_approved_tools: vec!["team/send".into(), "team/members".into(), "absent/tool".into()],
+            init: SessionInit {
+                mcp_servers: vec![server("team"), server("other")],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for frame in [
+            thread_start_params(&config).into_frame(1, "thread/start"),
+            thread_resume_params(&config, "th-1").into_frame(2, "thread/resume"),
+            thread_fork_params(&config, "th-1", None).into_frame(3, "thread/fork"),
+        ] {
+            let mcp = &frame["params"]["config"]["mcp_servers"];
+            assert_eq!(
+                mcp["team"]["tools"],
+                json!({ "send": { "approval_mode": "approve" }, "members": { "approval_mode": "approve" } })
+            );
+            assert_eq!(mcp["team"]["command"], "srv");
+            assert!(mcp["other"].get("tools").is_none(), "{mcp}");
+            assert!(mcp.get("absent").is_none(), "{mcp}");
+        }
+
+        config.read_only = false;
+        let frame = thread_start_params(&config).into_frame(4, "thread/start");
+        assert!(
+            frame["params"]["config"]["mcp_servers"]["team"].get("tools").is_none(),
+            "a member that can ask keeps codex's own approvals"
+        );
     }
 
     /// The assistant preset must NOT replace codex's built-in system prompt.

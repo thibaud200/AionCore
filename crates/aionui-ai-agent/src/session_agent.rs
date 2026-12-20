@@ -2596,8 +2596,9 @@ fn catalog_partial_from_caps(caps: &aionui_session::Capabilities) -> Option<aion
 /// MCP tool, for a read-only member to run without asking: claude
 /// `mcp__<server>__<tool>` (verified: `sdk.d.ts` 0.3.353, "Fully-qualified MCP
 /// tool name, e.g. mcp__server__tool_name"), agy `<server>/<tool>` (the name
-/// `AntigravityHookToolCall::display_name` gives an MCP call). Other backends
-/// need none here.
+/// `AntigravityHookToolCall::display_name` gives an MCP call), codex the same
+/// `<server>/<tool>`, which `codex_conn` turns into per-tool approval settings.
+/// Other backends need none here.
 fn read_only_pre_approved_tools(backend_label: &str) -> Vec<String> {
     let names = aionui_api_types::team_tool_descriptors()
         .into_iter()
@@ -2606,7 +2607,7 @@ fn read_only_pre_approved_tools(backend_label: &str) -> Vec<String> {
         "claude" => names
             .map(|name| format!("mcp__{TEAM_MCP_SERVER_NAME}__{name}"))
             .collect(),
-        "antigravity" => names.map(|name| format!("{TEAM_MCP_SERVER_NAME}/{name}")).collect(),
+        "antigravity" | "codex" => names.map(|name| format!("{TEAM_MCP_SERVER_NAME}/{name}")).collect(),
         _ => Vec::new(),
     }
 }
@@ -5411,7 +5412,7 @@ mod build_mapping_tests {
 
     /// The team tools a read-only member runs without asking, spelled the way each
     /// backend names an MCP tool: claude `mcp__<server>__<tool>` (agent SDK
-    /// `sdk.d.ts`), agy `<server>/<tool>` (`AntigravityHookToolCall::display_name`).
+    /// `sdk.d.ts`), agy and codex `<server>/<tool>`.
     /// Backends without a host-side allowlist get none.
     #[test]
     fn read_only_pre_approved_tools_use_each_backends_spelling() {
@@ -5422,7 +5423,7 @@ mod build_mapping_tests {
         assert_eq!(agy.len(), count);
         assert!(claude.contains(&format!("mcp__{TEAM_MCP_SERVER_NAME}__team_send_message")));
         assert!(agy.contains(&format!("{TEAM_MCP_SERVER_NAME}/team_send_message")));
-        assert!(read_only_pre_approved_tools("codex").is_empty());
+        assert_eq!(read_only_pre_approved_tools("codex"), agy);
         assert!(read_only_pre_approved_tools("opencode").is_empty());
     }
 

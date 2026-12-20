@@ -334,7 +334,7 @@ pub struct SessionConfig {
     /// `approval_policy`. `false` (default) = no restriction.
     pub read_only: bool,
     /// Tools a `read_only` session may still run without asking, spelled the
-    /// way the backend names them (claude `mcp__<server>__<tool>`, agy
+    /// way the backend names them (claude `mcp__<server>__<tool>`, agy and codex
     /// `<server>/<tool>`): the team's own coordination tools. Ignored unless
     /// `read_only`.
     pub pre_approved_tools: Vec<String>,
