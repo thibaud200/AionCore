@@ -568,9 +568,7 @@ fn thread_start_params(config: &SessionConfig) -> HandshakeParams {
     // above. It is applied post-discovery by `reconcile_codex_model` (validated).
     if !config.init.mcp_servers.is_empty() {
         let mut mcp_servers = build_codex_mcp_servers(&config.init.mcp_servers);
-        if config.read_only {
-            pre_approve_codex_mcp_tools(&mut mcp_servers, &config.pre_approved_tools);
-        }
+        pre_approve_codex_mcp_tools(&mut mcp_servers, &config.pre_approved_tools);
         params["config"] = json!({ "mcp_servers": mcp_servers });
     }
     if let Some(preset) = &config.init.preset_context {
@@ -663,10 +661,23 @@ fn build_codex_mcp_servers(servers: &[crate::backend::McpServerSpec]) -> Value {
     Value::Object(map)
 }
 
-/// Let a read-only session run `tools` (`<server>/<tool>`) without asking. Its
-/// approval policy is `never`, under which codex refuses any MCP call that would
-/// need an approval: "MCP tool call requires approval, but approval policy is
-/// never" (live, codex-cli 0.179.0). `tools.<tool>.approval_mode = "approve"`
+/// The approval policy a permission profile gets, matching what the orchestration
+/// layer resolves for `thread/start`: a read-only team member and full access
+/// never ask (`never`), every other profile asks when it needs to (`on-request`,
+/// the thread/start default).
+fn codex_approval_for_profile(profile_id: &str, read_only: bool) -> &'static str {
+    if read_only || profile_id == ":danger-full-access" {
+        "never"
+    } else {
+        "on-request"
+    }
+}
+
+/// Let the session run `tools` (`<server>/<tool>`) without asking. A read-only
+/// session's approval policy is `never`, under which codex refuses any MCP call
+/// that would need an approval: "MCP tool call requires approval, but approval
+/// policy is never" (live, codex-cli 0.179.0); under `on-request` it asks the
+/// user instead. `tools.<tool>.approval_mode = "approve"`
 /// lifts that for the named tool only: with one of a server's two tools named,
 /// the other was still refused, and the `read-only` sandbox still refused to
 /// create a file (live, 0.179.0). Names whose server is not in this session are
@@ -878,6 +889,11 @@ pub struct CodexSessionBackend {
     /// updated by `dispatch(SetModel)` + the `thread/settings/updated` notif. None
     /// until known → SetMode rejects (can't build a valid collaborationMode).
     current_model: Arc<Mutex<Option<String>>>,
+    /// The approval policy the last `SetMode` gave the thread, re-sent by a wake
+    /// handshake in place of the one the session opened with: a resume re-sends
+    /// `approvalPolicy`, so without this a session woken after a switch to full
+    /// access would ask again. `None` until a mode is set.
+    approval_policy_now: Arc<std::sync::Mutex<Option<String>>>,
     /// REST-recovery (`GET /confirmations`) source: the currently-open (unanswered)
     /// tool/file/elicitation approval requests, keyed by the SAME request_id the
     /// backend surfaced on `SessionEvent::Permission` (so the recovered card's
@@ -1354,6 +1370,7 @@ impl CodexSessionBackend {
             pending_auth_id,
             pending_tool_approvals,
             current_model,
+            approval_policy_now: Arc::new(std::sync::Mutex::new(None)),
             pending_sends,
             pending_discovery,
             pending_set,
@@ -1437,10 +1454,21 @@ impl CodexSessionBackend {
     /// so the reader fills `discovered`). Shared by `open_session` (the initial
     /// open) and `wake_handle` (an idle-wake re-attach), so the wire shape lives in
     /// one place.
+    /// The config a handshake sends: the one the session opened with, carrying
+    /// the approval policy of the mode set since.
+    fn handshake_config(&self) -> SessionConfig {
+        let mut config = self.wake.config.clone();
+        if let Some(approval) = self.approval_policy_now.lock().ok().and_then(|now| now.clone()) {
+            config.approval_policy = Some(approval);
+        }
+        config
+    }
+
     async fn run_handshake(&self, mode: HandshakeMode<'_>) -> Result<(), BackendError> {
         // A handshake is a fresh chance: any prior resume rejection belonged to
         // the previous process/attempt.
         *self.resume_poison.lock().await = None;
+        let config = self.handshake_config();
         self.write_frame(initialize_params().into_frame(self.next_rpc_id(), "initialize"))
             .await?;
 
@@ -1477,7 +1505,7 @@ impl CodexSessionBackend {
                 // (ELECTRON-3Q0).
                 let resume_id = self.next_rpc_id();
                 *self.pending_resume.lock().await = Some(resume_id);
-                self.write_frame(thread_resume_params(&self.wake.config, tid).into_frame(resume_id, "thread/resume"))
+                self.write_frame(thread_resume_params(&config, tid).into_frame(resume_id, "thread/resume"))
                     .await?;
             }
             HandshakeMode::Fork {
@@ -1496,13 +1524,12 @@ impl CodexSessionBackend {
                 let fork_id = self.next_rpc_id();
                 *self.pending_fork.lock().await = Some(fork_id);
                 self.write_frame(
-                    thread_fork_params(&self.wake.config, parent_thread_id, last_turn_id)
-                        .into_frame(fork_id, "thread/fork"),
+                    thread_fork_params(&config, parent_thread_id, last_turn_id).into_frame(fork_id, "thread/fork"),
                 )
                 .await?;
             }
             HandshakeMode::Fresh => {
-                self.write_frame(thread_start_params(&self.wake.config).into_frame(self.next_rpc_id(), "thread/start"))
+                self.write_frame(thread_start_params(&config).into_frame(self.next_rpc_id(), "thread/start"))
                     .await?;
             }
         }
@@ -4270,6 +4297,12 @@ impl SessionBackend for CodexSessionBackend {
                 // catalog (a stale custom id) is the reader's job on the response (a reject
                 // surfaces as a Notice), exactly as legacy `set_mode` relied on the backend.
                 let profile_id = codex_perm::normalize_to_profile_id(&mode);
+                // The profile alone leaves the approval policy where the thread
+                // started: a switch to full access still asked before every MCP
+                // call, and only `approvalPolicy: "never"` beside the profile ran
+                // the tool (live, codex-cli 0.179.0). Send the policy the same
+                // mode gets at thread/start.
+                let approval = codex_approval_for_profile(&profile_id, self.wake.config.read_only);
                 let tid = self.bound_thread().await?;
                 let id = self.next_rpc_id();
                 // Register the rpc id so the reader claims the response: a JSON-RPC
@@ -4283,10 +4316,14 @@ impl SessionBackend for CodexSessionBackend {
                     "jsonrpc": "2.0", "id": id, "method": "thread/settings/update",
                     "params": {
                         "threadId": tid,
-                        "permissions": profile_id
+                        "permissions": profile_id,
+                        "approvalPolicy": approval
                     }
                 });
                 self.write_frame(frame).await?;
+                if let Ok(mut now) = self.approval_policy_now.lock() {
+                    *now = Some(approval.to_owned());
+                }
                 Ok(CommandReceipt {
                     accepted: true,
                     admission: Admission::NoTurn,
@@ -7522,6 +7559,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mode_switch_sends_the_approval_policy_of_the_mode() {
+        // Full access stops asking only with `approvalPolicy: "never"` beside the
+        // profile; leaving it asks again. A woken session re-sends the last one.
+        let fake = fake_with_binding("th-6", None);
+        let captured = fake.captured_stdin();
+        let backend = CodexSessionBackend::build_with_io("codex-1", Box::new(fake)).await;
+        backend
+            .dispatch(Command::SetMode {
+                mode: "agent-full-access".into(),
+            })
+            .await
+            .expect("accepted");
+        let written = captured_str(&captured).await;
+        assert!(
+            written.contains(r#""permissions":":danger-full-access","approvalPolicy":"never""#)
+                || written.contains(r#""approvalPolicy":"never","permissions":":danger-full-access""#),
+            "full access never asks, got: {written}"
+        );
+        assert_eq!(backend.handshake_config().approval_policy.as_deref(), Some("never"));
+
+        backend
+            .dispatch(Command::SetMode {
+                mode: ":workspace".into(),
+            })
+            .await
+            .expect("accepted");
+        assert!(
+            captured_str(&captured)
+                .await
+                .contains(r#""approvalPolicy":"on-request""#)
+        );
+        assert_eq!(
+            backend.handshake_config().approval_policy.as_deref(),
+            Some("on-request")
+        );
+    }
+
+    #[test]
+    fn a_read_only_member_never_asks_whatever_its_profile() {
+        assert_eq!(codex_approval_for_profile(":read-only", true), "never");
+        assert_eq!(codex_approval_for_profile(":danger-full-access", false), "never");
+        assert_eq!(codex_approval_for_profile(":read-only", false), "on-request");
+        assert_eq!(codex_approval_for_profile(":workspace", false), "on-request");
+        assert_eq!(codex_approval_for_profile(":team-review", false), "on-request");
+    }
+
+    #[tokio::test]
     async fn a_read_only_member_keeps_the_read_only_profile() {
         // Moving a read-only team member off `:read-only` is refused before anything
         // reaches codex; re-applying `:read-only` (the open-time reconcile does) is not.
@@ -8151,10 +8235,11 @@ mod tests {
         assert!(frame["params"].get("baseInstructions").is_none());
     }
 
-    /// A read-only member never asks, and codex refuses every MCP call that would
-    /// ask: the team's tools are approved one by one, on start, resume and fork.
+    /// The named MCP tools are approved one by one, on start, resume and fork, and
+    /// only them: a read-only member never asks, so codex would refuse them, and a
+    /// member outside full auto would otherwise ask the user for each call.
     #[test]
-    fn a_read_only_member_pre_approves_only_the_named_mcp_tools() {
+    fn the_named_mcp_tools_are_pre_approved_and_only_them() {
         use crate::backend::{McpServerSpec, McpTransport, SessionInit};
         let server = |name: &str| McpServerSpec {
             name: name.into(),
@@ -8190,9 +8275,16 @@ mod tests {
 
         config.read_only = false;
         let frame = thread_start_params(&config).into_frame(4, "thread/start");
+        assert_eq!(
+            frame["params"]["config"]["mcp_servers"]["team"]["tools"]["send"]["approval_mode"], "approve",
+            "the list is honoured outside read-only too"
+        );
+
+        config.pre_approved_tools.clear();
+        let frame = thread_start_params(&config).into_frame(5, "thread/start");
         assert!(
             frame["params"]["config"]["mcp_servers"]["team"].get("tools").is_none(),
-            "a member that can ask keeps codex's own approvals"
+            "without a list codex keeps its own approvals"
         );
     }
 

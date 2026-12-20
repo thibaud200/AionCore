@@ -335,8 +335,10 @@ pub struct SessionConfig {
     pub read_only: bool,
     /// Tools a `read_only` session may still run without asking, spelled the
     /// way the backend names them (claude `mcp__<server>__<tool>`, agy and codex
-    /// `<server>/<tool>`): the team's own coordination tools. Ignored unless
-    /// `read_only`.
+    /// `<server>/<tool>`): the team's own coordination tools. claude and agy
+    /// read it only when `read_only`; codex approves these tools whenever the
+    /// list is set, which the orchestration layer does for every codex team
+    /// member.
     pub pre_approved_tools: Vec<String>,
     /// The orchestration layer's resolved bundled-CLI absolute path. `None` ⇒ the
     /// backend uses its historical bare command name ("claude"/"codex", resolved

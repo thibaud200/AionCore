@@ -309,6 +309,10 @@ pub struct AcpSessionBackend {
     /// response). Behind a sync Mutex so the sync `capabilities()` merges them
     /// without awaiting (the static base cannot carry per-session discovery).
     discovered: Arc<std::sync::Mutex<Discovered>>,
+    /// The mode the last `SetMode` asked for, re-applied after an idle wake: the
+    /// respawned agent reloads the session on its own default mode, and the
+    /// open-time reconcile only knows the mode the session opened with.
+    mode_now: Arc<std::sync::Mutex<Option<String>>>,
     rpc_id: AtomicU64,
     /// Live turn epoch (bumped on dispatch(Send), read by the reader to stamp).
     turn_gen: Arc<AtomicU64>,
@@ -636,6 +640,7 @@ impl AcpSessionBackend {
             session_id,
             capabilities: acp_capabilities(),
             discovered,
+            mode_now: Arc::new(std::sync::Mutex::new(None)),
             rpc_id: AtomicU64::new(0),
             turn_gen,
             stdin,
@@ -705,6 +710,60 @@ impl AcpSessionBackend {
             .config_options
             .iter()
             .any(|id| id == option_id)
+    }
+
+    /// After an idle wake, put the agent back on the mode switched to at runtime.
+    /// The reload comes back on the agent's own mode and the open-time reconcile
+    /// knows only the mode the session opened with, so a member switched to full
+    /// access asked again after its sleep. Writes the frame directly: this runs
+    /// inside the wake, where `dispatch` would wait on the wake itself.
+    async fn reapply_mode_after_wake(&self) {
+        let Some(want) = self.mode_now.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return;
+        };
+        let mut loaded = false;
+        for _ in 0..40 {
+            if self.pending_open.lock().await.is_none() {
+                loaded = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        if !loaded {
+            tracing::warn!(session_id = %self.session_id, mode = %want, "acp wake: session not reloaded in time; runtime mode not re-applied");
+            return;
+        }
+        let observed = self
+            .discovered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_mode
+            .clone();
+        let plan = reconcile_plan(
+            self.capabilities().supported_commands.set_mode,
+            Some(want.as_str()),
+            observed.as_deref(),
+            false,
+            None,
+            None,
+        );
+        if plan.is_empty() {
+            return;
+        }
+        let Some(sid) = self.acp_session_id.lock().await.clone() else {
+            return;
+        };
+        let id = self.next_rpc_id();
+        self.pending_set.lock().await.insert(id, format!("mode→{want}"));
+        if let Err(e) = self
+            .write_frame(json!({
+                "jsonrpc": "2.0", "id": id, "method": "session/set_mode",
+                "params": { "sessionId": sid, "modeId": want }
+            }))
+            .await
+        {
+            tracing::warn!(session_id = %self.session_id, mode = %want, error = %e, "acp wake: runtime mode not re-applied");
+        }
     }
 
     /// G6 (imperative shell): after `open_session`'s fire-and-forget handshake, the
@@ -853,6 +912,7 @@ impl AcpSessionBackend {
             reader.abort();
             return Err(e);
         }
+        self.reapply_mode_after_wake().await;
         Ok(ProcHandle::new(reader, io))
     }
 }
@@ -2333,6 +2393,7 @@ impl SessionBackend for AcpSessionBackend {
                     "params": { "sessionId": sid, "modeId": mode }
                 }))
                 .await?;
+                *self.mode_now.lock().unwrap_or_else(|e| e.into_inner()) = Some(mode);
                 Ok(CommandReceipt {
                     accepted: true,
                     admission: Admission::NoTurn,
@@ -3180,6 +3241,38 @@ mod tests {
     /// writing `session/set_mode` + `session/set_model` for the desired values. The
     /// idempotent case (observed already matches) writes nothing — proven separately
     /// in `reconcile_plan`'s unit test.
+    #[tokio::test]
+    async fn a_runtime_mode_is_reapplied_after_a_wake() {
+        let fake = FakeAgentIo::never_exits(Vec::new());
+        let captured = fake.captured_stdin();
+        let backend = AcpSessionBackend::build_with_io("s", Box::new(fake)).await;
+        backend.bind_for_test("acp-sid").await;
+        backend
+            .dispatch(Command::SetMode { mode: "yolo".into() })
+            .await
+            .expect("accepted");
+        // The reloaded agent came back on its own default.
+        backend.seed_observed_for_test(Some("default".into()), None).await;
+        captured.lock().await.clear();
+
+        backend.reapply_mode_after_wake().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let raw = String::from_utf8(captured.lock().await.clone()).unwrap();
+        let set_mode = raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .find(|f| f["method"] == "session/set_mode")
+            .expect("the runtime mode is written again");
+        assert_eq!(set_mode["params"]["modeId"], "yolo");
+
+        // Already on it: nothing more is written.
+        backend.seed_observed_for_test(Some("yolo".into()), None).await;
+        captured.lock().await.clear();
+        backend.reapply_mode_after_wake().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(captured.lock().await.is_empty(), "no set_mode when the agent kept it");
+    }
+
     #[tokio::test]
     async fn startup_reconcile_aligns_drifted_mode_and_model() {
         let fake = FakeAgentIo::never_exits(Vec::new());

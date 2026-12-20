@@ -2015,11 +2015,7 @@ pub async fn build_session_instance(
         // repeated `--add-dir` survives intact (probe-verified).
         extra_args: skill_delivery.plan.extra_args.clone(),
         read_only,
-        pre_approved_tools: if read_only {
-            read_only_pre_approved_tools(backend_label)
-        } else {
-            Vec::new()
-        },
+        pre_approved_tools: pre_approved_team_tools(backend_label, read_only, config.team_mcp_stdio_config.is_some()),
         ..Default::default()
     };
 
@@ -2609,6 +2605,21 @@ fn read_only_pre_approved_tools(backend_label: &str) -> Vec<String> {
             .collect(),
         "antigravity" | "codex" => names.map(|name| format!("{TEAM_MCP_SERVER_NAME}/{name}")).collect(),
         _ => Vec::new(),
+    }
+}
+
+/// The team tools a member runs without asking. A read-only member gets them on
+/// every backend that takes the list. A codex member gets them in any mode:
+/// outside full auto, codex asks the user before every MCP call, so each
+/// message or task update a teammate sends waited on a card in a conversation
+/// nobody was watching (seen live, codex-cli 0.179.0: 15 approval requests for
+/// the team's own tools in one task). These tools only exchange messages and
+/// tasks inside the team; they reach no file and run no command.
+fn pre_approved_team_tools(backend_label: &str, read_only: bool, team_member: bool) -> Vec<String> {
+    if read_only || (team_member && backend_label == "codex") {
+        read_only_pre_approved_tools(backend_label)
+    } else {
+        Vec::new()
     }
 }
 
@@ -5425,6 +5436,23 @@ mod build_mapping_tests {
         assert!(agy.contains(&format!("{TEAM_MCP_SERVER_NAME}/team_send_message")));
         assert_eq!(read_only_pre_approved_tools("codex"), agy);
         assert!(read_only_pre_approved_tools("opencode").is_empty());
+    }
+
+    #[test]
+    fn a_codex_team_member_runs_its_team_tools_without_asking_in_any_mode() {
+        let team_tools = read_only_pre_approved_tools("codex");
+        assert_eq!(pre_approved_team_tools("codex", false, true), team_tools);
+        assert_eq!(pre_approved_team_tools("codex", true, true), team_tools);
+        assert!(
+            pre_approved_team_tools("codex", false, false).is_empty(),
+            "not a team member"
+        );
+        // Other backends keep their own approvals outside a read-only team.
+        assert!(pre_approved_team_tools("claude", false, true).is_empty());
+        assert_eq!(
+            pre_approved_team_tools("claude", true, true),
+            read_only_pre_approved_tools("claude")
+        );
     }
 
     #[test]
