@@ -99,6 +99,20 @@ pub struct AcpBuildExtra {
     /// the first session open when no backend session id is bound yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<ForkSpec>,
+    /// The policy of the team this conversation is a member of, stamped by the
+    /// team service (`read_only` / `full_access`). Kept as text so an unknown
+    /// value cannot make the whole `extra` unreadable; only `read_only`
+    /// restricts the session (see [`Self::is_read_only_team_member`]).
+    #[serde(default)]
+    pub team_permission_policy: Option<String>,
+}
+
+impl AcpBuildExtra {
+    /// Whether this conversation belongs to a read-only team, in which case the
+    /// session must read only and never prompt, whatever mode it was given.
+    pub fn is_read_only_team_member(&self) -> bool {
+        self.team_permission_policy.as_deref().map(str::trim) == Some(crate::TeamPermissionPolicy::ReadOnly.as_str())
+    }
 }
 
 /// Aionrs-specific fields extracted from `extra` in build task options.

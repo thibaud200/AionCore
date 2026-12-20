@@ -3,7 +3,7 @@ use std::sync::Arc;
 use aionui_ai_agent::IWorkerTaskManager;
 use aionui_api_types::{
     AddAgentRequest, GetConfigOptionsResponse, McpRuntimeSnapshot, SetConfigOptionRequest, SetConfigOptionResponse,
-    TeamAgentInput, TeamMcpSelection, TeamToolTransport, assistant_mcp_binding_fingerprint,
+    TeamAgentInput, TeamMcpSelection, TeamPermissionPolicy, TeamToolTransport, assistant_mcp_binding_fingerprint,
 };
 use aionui_common::{AgentKillReason, AgentType, ProviderWithModel, generate_id};
 use aionui_db::models::{AgentMetadataRow, TeamRow};
@@ -16,7 +16,7 @@ use crate::mcp::TeamMcpStdioConfig;
 use crate::ports::TeamConversationBindingLookup;
 use crate::ports::{TeamAssistantCatalogPort, TeamToolCapabilityPort};
 use crate::service::inherit_team_workspace;
-use crate::service::spawn_support::{agent_type_for_backend, cli_backend_metadata, session_mode_for_backend};
+use crate::service::spawn_support::{agent_type_for_backend, cli_backend_metadata, team_session_mode_for_backend};
 use crate::types::{Team, TeamAgent, TeammateRole};
 use crate::workspace::TeamWorkspaceResolver;
 
@@ -52,6 +52,7 @@ struct NewAgentProvisioning {
     assistant_id: Option<String>,
     workspace: Option<String>,
     session_mode: Option<String>,
+    permission_policy: TeamPermissionPolicy,
 }
 
 pub(crate) struct PersistSpawnedAgentRequest {
@@ -238,6 +239,7 @@ impl TeamAgentProvisioner {
         team_id: &str,
         inputs: &[TeamAgentInput],
         shared_workspace: Option<&str>,
+        permission_policy: TeamPermissionPolicy,
     ) -> Result<InitialProvisioningResult, TeamError> {
         if inputs.is_empty() {
             return Err(TeamError::InvalidRequest("at least one agent is required".into()));
@@ -285,6 +287,7 @@ impl TeamAgentProvisioner {
                 leader_assistant_id.as_deref(),
                 shared_workspace,
                 None,
+                permission_policy,
                 Some(&leader_mcp_selection),
             )
             .await?;
@@ -341,6 +344,7 @@ impl TeamAgentProvisioner {
                     assistant_id.as_deref(),
                     Some(&team_workspace),
                     None,
+                    permission_policy,
                     Some(&mcp_selection),
                 )
                 .await?;
@@ -412,6 +416,7 @@ impl TeamAgentProvisioner {
                     assistant_id,
                     workspace: Some(workspace),
                     session_mode: row.session_mode.clone(),
+                    permission_policy: TeamPermissionPolicy::from_stored(row.permission_policy.as_deref()),
                 },
                 Some(&mcp_selection),
             )
@@ -472,6 +477,7 @@ impl TeamAgentProvisioner {
                     assistant_id: req.assistant_id,
                     workspace: Some(workspace),
                     session_mode: row.session_mode.clone(),
+                    permission_policy: TeamPermissionPolicy::from_stored(row.permission_policy.as_deref()),
                 },
                 Some(&mcp_selection),
             )
@@ -488,6 +494,7 @@ impl TeamAgentProvisioner {
         mcp_stdio_cfg: TeamMcpStdioConfig,
         task_manager: &Arc<dyn IWorkerTaskManager>,
         kill_existing: bool,
+        permission_policy: TeamPermissionPolicy,
     ) -> Result<Option<String>, TeamError> {
         let team_id = mcp_stdio_cfg.team_id.clone();
         let (transport, capabilities) = self.resolve_team_tool_transport(user_id, agent).await?;
@@ -514,13 +521,23 @@ impl TeamAgentProvisioner {
             .conversation_port
             .resolve_conversation_mcp_snapshot(user_id, &agent.conversation_id, agent.assistant_id.as_deref())
             .await?;
+        // Re-stamped on every attach from the team (the caller's session holds
+        // it; it never changes after creation) rather than trusting the member's
+        // stored extra: a rebuilt member comes back under the team's policy.
         match transport {
             TeamToolTransport::Mcp => {
-                self.write_team_mcp_runtime_config(user_id, agent, mcp_stdio_cfg, !kill_existing, &mcp_resolution)
-                    .await?
+                self.write_team_mcp_runtime_config(
+                    user_id,
+                    agent,
+                    mcp_stdio_cfg,
+                    !kill_existing,
+                    permission_policy,
+                    &mcp_resolution,
+                )
+                .await?
             }
             TeamToolTransport::CliAssumed => {
-                self.write_team_cli_runtime_config(user_id, agent, !kill_existing, &mcp_resolution)
+                self.write_team_cli_runtime_config(user_id, agent, !kill_existing, permission_policy, &mcp_resolution)
                     .await?
             }
         }
@@ -625,17 +642,23 @@ impl TeamAgentProvisioner {
         agent: &TeamAgent,
         mcp_stdio_cfg: TeamMcpStdioConfig,
         preserve_session_mode: bool,
+        permission_policy: TeamPermissionPolicy,
         mcp_resolution: &TeamMcpSnapshotResolution,
     ) -> Result<(), TeamError> {
         let cli_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, &agent.backend).await?;
         let agent_type = agent_type_for_backend(cli_metadata.as_ref(), &agent.backend)?;
-        let session_mode = session_mode_for_backend(&agent.backend, agent_type, cli_metadata.as_ref());
+        let session_mode =
+            team_session_mode_for_backend(&agent.backend, agent_type, cli_metadata.as_ref(), permission_policy);
         let mut patch = if preserve_session_mode {
-            serde_json::json!({ "team_mcp_stdio_config": mcp_stdio_cfg })
+            serde_json::json!({
+                "team_mcp_stdio_config": mcp_stdio_cfg,
+                "team_permission_policy": permission_policy.as_str(),
+            })
         } else {
             serde_json::json!({
                 "team_mcp_stdio_config": mcp_stdio_cfg,
                 "session_mode": session_mode,
+                "team_permission_policy": permission_policy.as_str(),
             })
         };
         merge_mcp_snapshot_into_patch(&mut patch, mcp_resolution);
@@ -655,17 +678,23 @@ impl TeamAgentProvisioner {
         user_id: &str,
         agent: &TeamAgent,
         preserve_session_mode: bool,
+        permission_policy: TeamPermissionPolicy,
         mcp_resolution: &TeamMcpSnapshotResolution,
     ) -> Result<(), TeamError> {
         let cli_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, &agent.backend).await?;
         let agent_type = agent_type_for_backend(cli_metadata.as_ref(), &agent.backend)?;
-        let session_mode = session_mode_for_backend(&agent.backend, agent_type, cli_metadata.as_ref());
+        let session_mode =
+            team_session_mode_for_backend(&agent.backend, agent_type, cli_metadata.as_ref(), permission_policy);
         let mut patch = if preserve_session_mode {
-            serde_json::json!({ "team_mcp_stdio_config": null })
+            serde_json::json!({
+                "team_mcp_stdio_config": null,
+                "team_permission_policy": permission_policy.as_str(),
+            })
         } else {
             serde_json::json!({
                 "team_mcp_stdio_config": null,
                 "session_mode": session_mode,
+                "team_permission_policy": permission_policy.as_str(),
             })
         };
         merge_mcp_snapshot_into_patch(&mut patch, mcp_resolution);
@@ -713,6 +742,7 @@ impl TeamAgentProvisioner {
                 input.assistant_id.as_deref(),
                 input.workspace.as_deref(),
                 input.session_mode.as_deref(),
+                input.permission_policy,
                 mcp_selection,
             )
             .await?;
@@ -743,6 +773,7 @@ impl TeamAgentProvisioner {
         assistant_id: Option<&str>,
         workspace: Option<&str>,
         session_mode: Option<&str>,
+        permission_policy: TeamPermissionPolicy,
         mcp_selection: Option<&TeamMcpSelection>,
     ) -> Result<ProvisionedConversation, TeamError> {
         let cli_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, backend).await?;
@@ -758,6 +789,7 @@ impl TeamAgentProvisioner {
             agent_type,
             cli_metadata.as_ref(),
             session_mode,
+            permission_policy,
             mcp_selection,
         );
         let provider_id = if agent_type == AgentType::Aionrs {
@@ -865,19 +897,27 @@ impl TeamAgentProvisioner {
         agent_type: AgentType,
         cli_metadata: Option<&AgentMetadataRow>,
         session_mode: Option<&str>,
+        permission_policy: TeamPermissionPolicy,
         mcp_selection: Option<&TeamMcpSelection>,
     ) -> serde_json::Value {
-        let session_mode = session_mode
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+        // A read-only team never takes a team-wide mode string: that string is
+        // one backend's mode id, and each member needs its own backend's
+        // read-only mode. `set_session_mode` refuses read-only teams, so a
+        // stored team mode can only come from a full-access team.
+        let team_mode = match permission_policy {
+            TeamPermissionPolicy::ReadOnly => None,
+            TeamPermissionPolicy::FullAccess => session_mode.map(str::trim).filter(|value| !value.is_empty()),
+        };
+        let session_mode = team_mode
             .map(str::to_owned)
-            .unwrap_or_else(|| session_mode_for_backend(backend, agent_type, cli_metadata));
+            .unwrap_or_else(|| team_session_mode_for_backend(backend, agent_type, cli_metadata, permission_policy));
         let mut extra = serde_json::json!({
             "teamId": team_id,
             "slot_id": slot_id,
             "role": role.to_string(),
             "backend": backend,
             "session_mode": session_mode,
+            "team_permission_policy": permission_policy.as_str(),
         });
         if agent_type != AgentType::Aionrs {
             extra["current_model_id"] = serde_json::Value::String(model.to_owned());
@@ -1516,7 +1556,13 @@ mod tests {
         let provisioner = test_provisioner_with_patches(events, Arc::clone(&patches));
 
         provisioner
-            .write_team_cli_runtime_config("user-test", &test_agent(), false, &TeamMcpSnapshotResolution::default())
+            .write_team_cli_runtime_config(
+                "user-test",
+                &test_agent(),
+                false,
+                TeamPermissionPolicy::FullAccess,
+                &TeamMcpSnapshotResolution::default(),
+            )
             .await
             .unwrap();
 
@@ -1545,7 +1591,14 @@ mod tests {
 
         let attach = tokio::spawn(async move {
             provisioner
-                .attach_agent_process("user-1", &agent, test_mcp_config(), &task_manager, true)
+                .attach_agent_process(
+                    "user-1",
+                    &agent,
+                    test_mcp_config(),
+                    &task_manager,
+                    true,
+                    TeamPermissionPolicy::FullAccess,
+                )
                 .await
         });
         while !*kill_started_rx.borrow() {
@@ -1587,7 +1640,14 @@ mod tests {
         let provisioner =
             test_provisioner_with_snapshot(Arc::clone(&events), Arc::clone(&patches), Some(snapshot.clone()));
         provisioner
-            .attach_agent_process("user-1", &agent, test_mcp_config(), &task_manager, false)
+            .attach_agent_process(
+                "user-1",
+                &agent,
+                test_mcp_config(),
+                &task_manager,
+                false,
+                TeamPermissionPolicy::FullAccess,
+            )
             .await
             .unwrap();
 
@@ -1623,7 +1683,14 @@ mod tests {
         let provisioner =
             test_provisioner_with_snapshot(Arc::clone(&events), Arc::clone(&patches), Some(test_mcp_snapshot()));
         provisioner
-            .attach_agent_process("user-1", &agent, test_mcp_config(), &task_manager, false)
+            .attach_agent_process(
+                "user-1",
+                &agent,
+                test_mcp_config(),
+                &task_manager,
+                false,
+                TeamPermissionPolicy::FullAccess,
+            )
             .await
             .unwrap();
 
@@ -1683,7 +1750,13 @@ mod tests {
         }];
 
         let error = match provisioner
-            .provision_initial_agents("user-1", "team-1", &inputs, Some("/workspace"))
+            .provision_initial_agents(
+                "user-1",
+                "team-1",
+                &inputs,
+                Some("/workspace"),
+                TeamPermissionPolicy::ReadOnly,
+            )
             .await
         {
             Err(error) => error,
@@ -1730,7 +1803,14 @@ mod tests {
         agent.backend = "aionrs".into();
 
         let error = provisioner
-            .attach_agent_process("user-1", &agent, test_mcp_config(), &task_manager, true)
+            .attach_agent_process(
+                "user-1",
+                &agent,
+                test_mcp_config(),
+                &task_manager,
+                true,
+                TeamPermissionPolicy::FullAccess,
+            )
             .await
             .expect_err("repository failure must abort attach");
 
@@ -1767,6 +1847,7 @@ mod tests {
             AgentType::Acp,
             None,
             None,
+            TeamPermissionPolicy::FullAccess,
             Some(&selection),
         );
 
@@ -1795,11 +1876,87 @@ mod tests {
             AgentType::Acp,
             None,
             None,
+            TeamPermissionPolicy::FullAccess,
             None,
         );
 
         assert!(extra.get("selected_mcp_server_ids").is_none());
         assert!(extra.get("selected_session_mcp_servers").is_none());
+    }
+
+    fn extra_for(
+        provisioner: &TeamAgentProvisioner,
+        backend: &str,
+        agent_type: AgentType,
+        team_mode: Option<&str>,
+        policy: TeamPermissionPolicy,
+    ) -> serde_json::Value {
+        provisioner.build_team_extra(
+            "team-1",
+            "slot-1",
+            TeammateRole::Teammate,
+            backend,
+            "model",
+            None,
+            Some("/ws"),
+            agent_type,
+            None,
+            team_mode,
+            policy,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn read_only_team_member_gets_its_own_backends_read_only_mode() {
+        let provisioner = test_provisioner(Arc::new(Mutex::new(Vec::new())));
+        for (backend, agent_type, mode) in [
+            ("claude", AgentType::Acp, "dontAsk"),
+            ("codex", AgentType::Acp, "read-only"),
+            ("antigravity", AgentType::Antigravity, "plan"),
+            ("opencode", AgentType::Acp, "default"),
+        ] {
+            let extra = extra_for(&provisioner, backend, agent_type, None, TeamPermissionPolicy::ReadOnly);
+            assert_eq!(extra["session_mode"], mode, "{backend}");
+            assert_eq!(extra["team_permission_policy"], "read_only", "{backend}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_team_ignores_a_team_wide_mode_string() {
+        // A stored team mode is one backend's id (the leader's); applying it to
+        // a read-only member would replace that member's read-only mode.
+        let provisioner = test_provisioner(Arc::new(Mutex::new(Vec::new())));
+        let extra = extra_for(
+            &provisioner,
+            "codex",
+            AgentType::Acp,
+            Some("bypassPermissions"),
+            TeamPermissionPolicy::ReadOnly,
+        );
+        assert_eq!(extra["session_mode"], "read-only");
+    }
+
+    #[tokio::test]
+    async fn full_access_team_keeps_full_auto_and_the_team_mode() {
+        let provisioner = test_provisioner(Arc::new(Mutex::new(Vec::new())));
+        let extra = extra_for(
+            &provisioner,
+            "claude",
+            AgentType::Acp,
+            None,
+            TeamPermissionPolicy::FullAccess,
+        );
+        assert_eq!(extra["session_mode"], "bypassPermissions");
+        assert_eq!(extra["team_permission_policy"], "full_access");
+        let extra = extra_for(
+            &provisioner,
+            "claude",
+            AgentType::Acp,
+            Some("acceptEdits"),
+            TeamPermissionPolicy::FullAccess,
+        );
+        assert_eq!(extra["session_mode"], "acceptEdits");
     }
 
     fn snapshot_with_one_server() -> McpRuntimeSnapshot {

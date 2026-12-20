@@ -13,8 +13,8 @@ use aionui_api_types::{
     InterruptTeamAgentRequest, SetConfigOptionRequest, SetConfigOptionResponse, TeamActivityCursor,
     TeamActivityPageResponse, TeamAgentResponse, TeamAgentRuntimeStatus, TeamContextResetAvailability,
     TeamContextResetResponse, TeamContextResetRuntimeStatus, TeamContextResetStatus, TeamInterruptAgentResponse,
-    TeamMailboxMessageResponse, TeamResponse, TeamRunAckResponse, TeamRunStateResponse, TeamSessionBinding,
-    TeamSessionPhase, TeamSessionStatus, TeamSessionStatusPayload, TeamTaskResponse, TeamToolCall,
+    TeamMailboxMessageResponse, TeamPermissionPolicy, TeamResponse, TeamRunAckResponse, TeamRunStateResponse,
+    TeamSessionBinding, TeamSessionPhase, TeamSessionStatus, TeamSessionStatusPayload, TeamTaskResponse, TeamToolCall,
     TeamToolContextResponse, TeamToolErrorCode, TeamToolErrorPayload, TeamToolTransport, WebSocketMessage,
 };
 use aionui_common::{AgentKillReason, ConversationStatus, TimestampMs, generate_id, now_ms};
@@ -70,6 +70,9 @@ pub const MAX_ACTIVITY_LIMIT: i64 = 1000;
 /// Upper bound on how many task ids one dependency-resolution request may
 /// look up, to bound query size regardless of client input.
 pub const MAX_TASK_ID_LOOKUP: usize = 200;
+/// Why a read-only team refuses a mode switch, team-wide or for one member.
+const READ_ONLY_TEAM_MODE_LOCKED: &str =
+    "this team is read-only: its members' modes cannot be changed; create a full-access team instead";
 
 /// Which item kinds the unified activity feed returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -781,10 +784,18 @@ impl TeamSessionService {
 
         let team_id = generate_id();
         let now = now_ms();
+        // Full access only when the caller asks for it.
+        let permission_policy = req.permission_policy.unwrap_or(TeamPermissionPolicy::ReadOnly);
 
         let provisioned = self
             .provisioner()
-            .provision_initial_agents(user_id, &team_id, &req.agents, shared_workspace.as_deref())
+            .provision_initial_agents(
+                user_id,
+                &team_id,
+                &req.agents,
+                shared_workspace.as_deref(),
+                permission_policy,
+            )
             .await?;
         let agents = provisioned.agents;
         let lead_agent_id = provisioned.lead_agent_id;
@@ -808,6 +819,7 @@ impl TeamSessionService {
             updated_at: now,
             project_id,
             folder_id,
+            permission_policy: Some(permission_policy.as_str().to_owned()),
         };
         self.repo.create_team(&row).await?;
 
@@ -817,6 +829,7 @@ impl TeamSessionService {
             workspace: team_workspace,
             agents,
             lead_agent_id,
+            permission_policy,
             created_at: now,
             updated_at: now,
         };
@@ -829,6 +842,7 @@ impl TeamSessionService {
                 "auto_from_leader"
             },
             agent_count = team.agents.len(),
+            permission_policy = permission_policy.as_str(),
             "Team created"
         );
 
@@ -1897,10 +1911,15 @@ impl TeamSessionService {
         }
 
         let options = self.conversation_port.get_config_options(conversation_id).await?;
-        let is_global_mode = member.role == TeammateRole::Lead
-            && options.config_options.iter().any(|option| {
-                option.id == option_id && (option.category.as_deref() == Some("mode") || option.id == "mode")
-            });
+        let is_mode_option = options.config_options.iter().any(|option| {
+            option.id == option_id && (option.category.as_deref() == Some("mode") || option.id == "mode")
+        });
+        // A read-only team's members keep their read-only mode: switching one in
+        // its own conversation would reopen writes the team was created without.
+        if is_mode_option && team.permission_policy.is_read_only() {
+            return Err(TeamError::InvalidRequest(READ_ONLY_TEAM_MODE_LOCKED.to_owned()));
+        }
+        let is_global_mode = member.role == TeammateRole::Lead && is_mode_option;
         if is_global_mode
             && let Some(starting_member) = team
                 .agents
@@ -3105,6 +3124,12 @@ impl TeamSessionService {
 
     pub async fn set_session_mode(&self, user_id: &str, team_id: &str, mode: &str) -> Result<(), TeamError> {
         let team = self.load_owned_team(user_id, team_id).await?;
+        // One mode string for the whole team would replace each member's own
+        // read-only mode (and the leader's mode ids mean nothing to the other
+        // backends), so a read-only team keeps its policy until it is recreated.
+        if team.permission_policy.is_read_only() {
+            return Err(TeamError::InvalidRequest(READ_ONLY_TEAM_MODE_LOCKED.to_owned()));
+        }
         if let Some(starting_member) = team
             .agents
             .iter()
@@ -3254,7 +3279,8 @@ mod tests {
     };
     use aionui_api_types::{
         AddAgentRequest, ConfigOptionConfirmation, SetConfigOptionRequest, SetConfigOptionResponse,
-        TeamContextResetAvailability, TeamContextResetRuntimeStatus, TeamContextResetStatus, TeamRunTargetRole,
+        TeamContextResetAvailability, TeamContextResetRuntimeStatus, TeamContextResetStatus, TeamPermissionPolicy,
+        TeamRunTargetRole,
     };
     use aionui_common::{AgentKillReason, AgentType, ConversationStatus, TimestampMs, now_ms};
     use aionui_db::{IConversationRepository, ITeamRepository};
@@ -3480,6 +3506,12 @@ mod tests {
         }
     }
 
+    /// A team that may switch modes: a read-only team refuses `set_session_mode`.
+    fn full_access(mut request: aionui_api_types::CreateTeamRequest) -> aionui_api_types::CreateTeamRequest {
+        request.permission_policy = Some(TeamPermissionPolicy::FullAccess);
+        request
+    }
+
     fn two_agent_team_request(name: &str) -> aionui_api_types::CreateTeamRequest {
         aionui_api_types::CreateTeamRequest {
             name: name.into(),
@@ -3502,6 +3534,7 @@ mod tests {
                 },
             ],
             workspace: None,
+            permission_policy: None,
         }
     }
 
@@ -3918,10 +3951,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_only_team_refuses_a_members_mode_switch_but_not_its_model() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Read Only Member Mode"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        for agent in &created.assistants {
+            session
+                .work_coordinator()
+                .set_runtime_constraint(&agent.slot_id, RuntimeConstraint::Ready);
+        }
+
+        for agent in &created.assistants {
+            let error = svc
+                .set_conversation_config_option(
+                    "user-test",
+                    &created.id,
+                    &agent.conversation_id,
+                    "mode",
+                    SetConfigOptionRequest {
+                        value: "full_auto".to_owned(),
+                    },
+                )
+                .await
+                .expect_err("a read-only member keeps its mode");
+            assert!(
+                matches!(error, TeamError::InvalidRequest(_)),
+                "{}: {error:?}",
+                agent.role
+            );
+        }
+
+        svc.set_conversation_config_option(
+            "user-test",
+            &created.id,
+            &created.assistants[0].conversation_id,
+            "model",
+            SetConfigOptionRequest {
+                value: "another-model".to_owned(),
+            },
+        )
+        .await
+        .expect("a read-only team can still switch models");
+    }
+
+    #[tokio::test]
     async fn starting_member_blocks_only_its_config_and_model_updates() {
         let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
         let created = svc
-            .create_team("user-test", two_agent_team_request("Starting Config Gate"))
+            .create_team("user-test", full_access(two_agent_team_request("Starting Config Gate")))
             .await
             .unwrap();
         svc.ensure_session("user-test", &created.id).await.unwrap();
@@ -4001,7 +4082,7 @@ mod tests {
     async fn session_mode_update_is_rejected_before_persistence_when_any_member_is_starting() {
         let (svc, repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
         let created = svc
-            .create_team("user-test", two_agent_team_request("Starting Mode Gate"))
+            .create_team("user-test", full_access(two_agent_team_request("Starting Mode Gate")))
             .await
             .unwrap();
         svc.ensure_session("user-test", &created.id).await.unwrap();
@@ -4045,7 +4126,7 @@ mod tests {
         let (svc, _repo, _task_manager, conv_repo, broadcaster) =
             setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
         let created = svc
-            .create_team("user-test", two_agent_team_request("Clear Context"))
+            .create_team("user-test", full_access(two_agent_team_request("Clear Context")))
             .await
             .unwrap();
         let worker = created
@@ -4736,10 +4817,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_team_created_without_a_policy_is_read_only_for_every_member() {
+        let (svc, repo, _task_manager, conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Default Read Only"))
+            .await
+            .unwrap();
+        assert_eq!(created.permission_policy, TeamPermissionPolicy::ReadOnly);
+
+        let row = repo
+            .get_team("user-test", &created.id)
+            .await
+            .unwrap()
+            .expect("team row");
+        assert_eq!(row.permission_policy.as_deref(), Some("read_only"));
+
+        let added = svc
+            .add_agent(
+                "user-test",
+                &created.id,
+                AddAgentRequest {
+                    name: "Worker".to_owned(),
+                    role: "teammate".to_owned(),
+                    backend: Some("acp".to_owned()),
+                    model: "claude".to_owned(),
+                    assistant_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        // Initial members and the one added later all carry the policy, and none
+        // is seeded with a full-auto mode.
+        for conversation_id in created
+            .assistants
+            .iter()
+            .map(|agent| agent.conversation_id.clone())
+            .chain(std::iter::once(added.conversation_id.clone()))
+        {
+            let extra = conv_repo.get_extra(&conversation_id).expect("member extra");
+            assert_eq!(extra["team_permission_policy"], "read_only", "{conversation_id}");
+            assert_eq!(extra["session_mode"], "default", "{conversation_id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_only_team_refuses_a_team_wide_mode_switch() {
+        let (svc, repo, _task_manager, conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", single_agent_team_request("Read Only Gate"))
+            .await
+            .unwrap();
+
+        let err = svc
+            .set_session_mode("user-test", &created.id, "full_auto")
+            .await
+            .expect_err("a read-only team must not switch modes");
+        assert!(matches!(err, TeamError::InvalidRequest(_)), "{err:?}");
+
+        let row = repo
+            .get_team("user-test", &created.id)
+            .await
+            .unwrap()
+            .expect("team row");
+        assert_eq!(row.session_mode, None);
+        let extra = conv_repo
+            .get_extra(&created.assistants[0].conversation_id)
+            .expect("leader extra");
+        assert_eq!(extra["session_mode"], "default");
+    }
+
+    #[tokio::test]
+    async fn an_explicit_full_access_team_keeps_full_auto() {
+        let (svc, repo, _task_manager, conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", full_access(single_agent_team_request("Full Access")))
+            .await
+            .unwrap();
+        assert_eq!(created.permission_policy, TeamPermissionPolicy::FullAccess);
+        let row = repo
+            .get_team("user-test", &created.id)
+            .await
+            .unwrap()
+            .expect("team row");
+        assert_eq!(row.permission_policy.as_deref(), Some("full_access"));
+        let extra = conv_repo
+            .get_extra(&created.assistants[0].conversation_id)
+            .expect("leader extra");
+        assert_eq!(extra["team_permission_policy"], "full_access");
+        assert_eq!(extra["session_mode"], "yolo");
+    }
+
+    #[tokio::test]
     async fn set_session_mode_persists_team_mode_and_new_agents_inherit_it() {
         let (svc, repo, _task_manager, conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
         let created = svc
-            .create_team("user-test", single_agent_team_request("Team Mode Seed"))
+            .create_team("user-test", full_access(single_agent_team_request("Team Mode Seed")))
             .await
             .unwrap();
 
@@ -4798,7 +4970,7 @@ mod tests {
         let (svc, repo, _task_manager, conv_repo, _broadcaster) =
             setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager);
         let created = svc
-            .create_team("user-test", single_agent_team_request("Partial Mode Seed"))
+            .create_team("user-test", full_access(single_agent_team_request("Partial Mode Seed")))
             .await
             .unwrap();
         let mut row = repo

@@ -48,6 +48,7 @@ fn make_team_for_user(id: &str, user_id: &str, name: &str) -> TeamRow {
         updated_at: now,
         project_id: None,
         folder_id: None,
+        permission_policy: None,
     }
 }
 

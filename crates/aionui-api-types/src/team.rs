@@ -97,6 +97,46 @@ impl<'de> Deserialize<'de> for TeamAgentInput {
     }
 }
 
+/// What the members of a team may do to the workspace, chosen when the team
+/// is created and applied to the leader and to every member, including the
+/// ones the leader spawns later.
+///
+/// - `ReadOnly`: members read and report. On claude, codex and agy, file edits
+///   and commands are refused without a prompt and only reads and the team's
+///   own coordination tools run; other backends keep asking before each tool.
+/// - `FullAccess`: members run unattended with each backend's full-auto mode,
+///   which is how every team ran before this setting existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamPermissionPolicy {
+    ReadOnly,
+    FullAccess,
+}
+
+impl TeamPermissionPolicy {
+    /// The value stored in `teams.permission_policy` and in a member's `extra`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    /// The policy of a stored team. `NULL` (a team created before the setting
+    /// existed) and any unknown value read as `FullAccess`, the behaviour those
+    /// teams were created with, so an upgrade changes nothing for them.
+    pub fn from_stored(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("read_only") => Self::ReadOnly,
+            _ => Self::FullAccess,
+        }
+    }
+
+    pub fn is_read_only(self) -> bool {
+        self == Self::ReadOnly
+    }
+}
+
 /// Request body for `POST /api/teams`.
 ///
 /// Creates a team with the given name and agent list.
@@ -108,6 +148,10 @@ pub struct CreateTeamRequest {
     pub agents: Vec<TeamAgentInput>,
     #[serde(default)]
     pub workspace: Option<String>,
+    /// Omitted means [`TeamPermissionPolicy::ReadOnly`]: full access is only
+    /// ever granted when the caller asks for it.
+    #[serde(default)]
+    pub permission_policy: Option<TeamPermissionPolicy>,
 }
 
 /// Request body for `PATCH /api/teams/:id/name`.
@@ -593,8 +637,15 @@ pub struct TeamResponse {
     pub assistants: Vec<TeamAgentResponse>,
     #[serde(skip_serializing_if = "Option::is_none", alias = "lead_agent_id")]
     pub leader_assistant_id: Option<String>,
+    /// Missing in a payload from an older backend: those teams ran with full access.
+    #[serde(default = "full_access_policy")]
+    pub permission_policy: TeamPermissionPolicy,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
+}
+
+fn full_access_policy() -> TeamPermissionPolicy {
+    TeamPermissionPolicy::FullAccess
 }
 
 /// Type alias for team list responses.
@@ -1297,6 +1348,7 @@ mod tests {
             leader_assistant_id: Some("slot-1".into()),
             created_at: 1700000000000,
             updated_at: 1700001000000,
+            permission_policy: TeamPermissionPolicy::FullAccess,
         };
         let json = serde_json::to_value(&team).unwrap();
         assert_eq!(json["id"], "team-1");
@@ -1319,6 +1371,7 @@ mod tests {
             leader_assistant_id: None,
             created_at: 1700000000000,
             updated_at: 1700000000000,
+            permission_policy: TeamPermissionPolicy::FullAccess,
         };
         let json = serde_json::to_value(&team).unwrap();
         assert!(json.get("leader_assistant_id").is_none());
@@ -1469,6 +1522,7 @@ mod tests {
             leader_assistant_id: Some("s1".into()),
             created_at: 1000,
             updated_at: 2000,
+            permission_policy: TeamPermissionPolicy::FullAccess,
         };
         let json = serde_json::to_string(&team).unwrap();
         let parsed: TeamResponse = serde_json::from_str(&json).unwrap();

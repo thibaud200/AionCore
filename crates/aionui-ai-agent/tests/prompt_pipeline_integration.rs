@@ -52,6 +52,7 @@ async fn fixture_params(
         session_mcp_servers: vec![],
         user_id: None,
         fork: None,
+        team_permission_policy: None,
     };
 
     Arc::new(

@@ -1,4 +1,5 @@
 use super::*;
+use aionui_api_types::TeamPermissionPolicy;
 use aionui_common::AgentType;
 use aionui_db::models::AgentMetadataRow;
 use aionui_db::{IAgentMetadataRepository, resolve_agent_binding_from_rows};
@@ -76,6 +77,24 @@ pub(crate) fn session_mode_for_backend(
         return yolo_id.to_owned();
     }
     agent_type.full_auto_mode_id(Some(backend)).to_owned()
+}
+
+/// The mode a team member is spawned with under the team's permission policy.
+///
+/// Full access keeps the backend's full-auto mode ([`session_mode_for_backend`]).
+/// Read only uses [`AgentType::read_only_mode_id`]; the session layer reads the
+/// `team_permission_policy` the member's extra carries and enforces the rest
+/// (tool set, sandbox, approval answers) whatever the stored mode says.
+pub(crate) fn team_session_mode_for_backend(
+    backend: &str,
+    agent_type: AgentType,
+    acp_metadata: Option<&AgentMetadataRow>,
+    policy: TeamPermissionPolicy,
+) -> String {
+    match policy {
+        TeamPermissionPolicy::FullAccess => session_mode_for_backend(backend, agent_type, acp_metadata),
+        TeamPermissionPolicy::ReadOnly => agent_type.read_only_mode_id(Some(backend)).to_owned(),
+    }
 }
 
 pub(crate) async fn resolve_runtime_backend(

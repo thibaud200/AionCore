@@ -762,6 +762,7 @@ async fn setup_session_with_turn_recorder_inner(
         lead_agent_id: Some("lead-1".into()),
         created_at: 1000,
         updated_at: 1000,
+        permission_policy: aionui_api_types::TeamPermissionPolicy::FullAccess,
     };
 
     let session = TeamSession::start(
@@ -820,6 +821,7 @@ async fn setup_session_with_runtime_ports(
         lead_agent_id: Some("lead-1".into()),
         created_at: 1000,
         updated_at: 1000,
+        permission_policy: aionui_api_types::TeamPermissionPolicy::FullAccess,
     };
 
     let session = TeamSession::start(

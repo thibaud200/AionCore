@@ -1,0 +1,13 @@
+-- Migration 045: a team's permission policy, chosen when it is created.
+--
+-- `read_only`: the leader and every member read and report; file edits and
+-- commands are refused without a prompt. `full_access`: every member runs with
+-- its backend's full-auto mode.
+--
+-- Existing teams keep NULL, which the team service reads as `full_access`:
+-- that is the mode they were created with (every member used to be spawned in
+-- full auto), so this migration changes nothing about how they run.
+--
+-- SQLite has no `ADD COLUMN IF NOT EXISTS`; the migration runner applies each
+-- file once, as with 043's `skill_delivery` column.
+ALTER TABLE teams ADD COLUMN permission_policy TEXT;

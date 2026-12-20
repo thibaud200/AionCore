@@ -318,6 +318,19 @@ pub struct SessionConfig {
     /// `CodexWakeRecipe.config`) so a resume re-applies the same policy (R16
     /// continuity). Backends other than codex ignore it.
     pub approval_policy: Option<String>,
+    /// A member of a read-only team: it may read the workspace but never edit
+    /// files or run commands, and it never asks the user. Each backend enforces
+    /// this its own way, and refuses a runtime mode switch while it holds:
+    /// claude spawns with only its read tools under `dontAsk`; agy stays on
+    /// `plan` and its hook gate answers every tool itself. codex gets its
+    /// `read-only` sandbox and `never` approvals through `sandbox_mode` /
+    /// `approval_policy`. `false` (default) = no restriction.
+    pub read_only: bool,
+    /// Tools a `read_only` session may still run without asking, spelled the
+    /// way the backend names them (claude `mcp__<server>__<tool>`, agy
+    /// `<server>/<tool>`): the team's own coordination tools. Ignored unless
+    /// `read_only`.
+    pub pre_approved_tools: Vec<String>,
     /// The orchestration layer's resolved bundled-CLI absolute path. `None` ⇒ the
     /// backend uses its historical bare command name ("claude"/"codex", resolved
     /// via PATH), byte-identical to pre-bundling. Filled by the app registry

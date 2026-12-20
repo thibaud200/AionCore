@@ -155,6 +155,38 @@ impl AgentType {
             | AgentType::Remote => "yolo",
         }
     }
+
+    /// The mode a member of a read-only team runs on — the counterpart of
+    /// [`Self::full_auto_mode_id`].
+    ///
+    /// - claude `dontAsk`: "Don't prompt for permissions, deny if not
+    ///   pre-approved" (verified: `@anthropic-ai/claude-agent-sdk` 0.3.353
+    ///   `sdk.d.ts` `PermissionMode`; `claude --help` 2.1.287 / 2.1.353).
+    /// - codex `read-only`: its read-only permission profile and sandbox.
+    /// - agy `plan`: "research & plan only". agy runs commands in every mode
+    ///   (migration 034), so its host-side hook gate is what refuses them.
+    /// - every other backend `default`: no silent read-only mode is known for
+    ///   it, so it keeps asking rather than running unattended.
+    ///
+    /// The mode alone is not the whole policy: the session layer also limits
+    /// claude's tools, gives codex `never` approvals, and answers agy's tool
+    /// calls itself.
+    pub fn read_only_mode_id(&self, backend: Option<&str>) -> &'static str {
+        match self {
+            AgentType::Antigravity => "plan",
+            AgentType::Acp => match backend {
+                Some("claude") => "dontAsk",
+                Some("codex") => "read-only",
+                _ => "default",
+            },
+            AgentType::Aionrs
+            | AgentType::Gemini
+            | AgentType::Codex
+            | AgentType::OpenclawGateway
+            | AgentType::Nanobot
+            | AgentType::Remote => "default",
+        }
+    }
 }
 
 /// Runtime status of a conversation.

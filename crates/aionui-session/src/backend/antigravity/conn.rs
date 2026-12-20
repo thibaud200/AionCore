@@ -181,6 +181,38 @@ pub fn antigravity_capabilities() -> Capabilities {
     }
 }
 
+/// The mode a read-only team member runs on: "Research and plan only".
+const READ_ONLY_MODE: &str = "plan";
+
+/// agy's tools that only read, taken from the tool names the agy 1.6.1 binary
+/// itself embeds (`strings`: `view_file`, `list_dir`, `grep_search`, … next to
+/// `run_command`, `write_to_file`, `replace_file_content`). No hook payload for
+/// them has been captured yet, so this is an allowlist: a read tool missing
+/// from it is refused (the member cannot read with it), never a write tool let
+/// through.
+const AGY_READ_ONLY_TOOLS: [&str; 8] = [
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "view_content_chunk",
+    "list_dir",
+    "grep_search",
+    "find_by_name",
+    "codebase_search",
+];
+
+/// A read-only member's answer to one tool call: its read tools and the
+/// pre-approved team tools run, everything else (edits, commands, browser,
+/// web, other MCP servers) is refused.
+fn read_only_decision(tool_name: &str, pre_approved: &[String]) -> PermissionDecision {
+    let tool_name = tool_name.trim();
+    if AGY_READ_ONLY_TOOLS.contains(&tool_name) || pre_approved.iter().any(|t| t == tool_name) {
+        PermissionDecision::Approved
+    } else {
+        PermissionDecision::Denied
+    }
+}
+
 /// agy's fixed mode axis (`--mode`). Unlike models this never depends on the
 /// account, so it needs no probe.
 pub fn antigravity_modes() -> Vec<ModeInfo> {
@@ -558,7 +590,14 @@ impl AntigravitySessionBackend {
     }
 
     /// The mode this session is on right now, honouring a runtime switch.
+    ///
+    /// A read-only team member stays on `plan` whatever was persisted or
+    /// switched: it is never full auto, so its hook stays installed and every
+    /// tool call reaches [`read_only_decision`].
     fn effective_mode(&self) -> Option<String> {
+        if self.config.read_only {
+            return Some(READ_ONLY_MODE.to_owned());
+        }
         self.mode_override
             .read()
             .ok()
@@ -925,6 +964,14 @@ impl SessionBackend for AntigravitySessionBackend {
                 admission: Admission::Started,
                 turn_gen: self.turn_gen.load(Ordering::SeqCst),
             }),
+            // A read-only team member keeps `plan`: any other mode would at best
+            // change nothing (the gate re-reads `effective_mode`) and at worst
+            // tell the UI it switched when it did not.
+            Command::SetMode { ref mode } if self.config.read_only && mode.trim() != READ_ONLY_MODE => {
+                Err(BackendError::CommandNotSupported {
+                    command: "set_mode (read-only team member)",
+                })
+            }
             // Mode/model are spawn-time flags for agy: there is no live process
             // to reconfigure, so the next turn simply picks up the new value.
             Command::SetMode { ref mode } => {
@@ -1057,6 +1104,19 @@ impl SessionBackend for AntigravitySessionBackend {
     }
 
     async fn request_external_permission(&self, tool_name: String, input: serde_json::Value) -> PermissionDecision {
+        // A read-only team member never shows a card: nobody is watching a
+        // teammate's conversation, and agy runs the tool anyway once its hook
+        // times out. Answer at once instead.
+        if self.config.read_only {
+            let decision = read_only_decision(&tool_name, &self.config.pre_approved_tools);
+            tracing::info!(
+                session_id = %self.session_id,
+                tool = %tool_name,
+                approved = matches!(decision, PermissionDecision::Approved),
+                "antigravity: read-only team member — answered without a prompt"
+            );
+            return decision;
+        }
         // Full auto answers itself. The hook file is only removed for sessions
         // that START in full auto; a session switched into it mid-conversation
         // still has the hook installed, and without this it would keep raising
@@ -1405,6 +1465,72 @@ mod tests {
             deferred_mode_confirm: Arc::new(Mutex::new(None)),
             queued: Arc::new(Mutex::new(VecDeque::new())),
         })
+    }
+
+    #[test]
+    fn a_read_only_member_runs_only_read_tools_and_pre_approved_team_tools() {
+        let team_tools = vec!["aionui-team/team_send_message".to_owned()];
+        for read_tool in AGY_READ_ONLY_TOOLS {
+            assert_eq!(
+                read_only_decision(read_tool, &team_tools),
+                PermissionDecision::Approved,
+                "{read_tool}"
+            );
+        }
+        assert_eq!(
+            read_only_decision("aionui-team/team_send_message", &team_tools),
+            PermissionDecision::Approved
+        );
+        for refused in [
+            "run_command",
+            "write_to_file",
+            "replace_file_content",
+            "other-server/some_tool",
+            "",
+        ] {
+            assert_eq!(
+                read_only_decision(refused, &team_tools),
+                PermissionDecision::Denied,
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_only_member_answers_without_a_card_and_stays_on_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = backend_with_hook_body(dir.path(), Some("yolo"), Some("{}"));
+        {
+            let backend = Arc::get_mut(&mut b).expect("sole owner");
+            backend.config.read_only = true;
+            backend.config.pre_approved_tools = vec!["aionui-team/team_send_message".to_owned()];
+        }
+        assert_eq!(b.effective_mode().as_deref(), Some(READ_ONLY_MODE));
+        assert!(!b.is_full_auto(), "a persisted yolo must not reach a read-only member");
+
+        assert_eq!(
+            b.request_external_permission("run_command".into(), json!({})).await,
+            PermissionDecision::Denied
+        );
+        assert_eq!(
+            b.request_external_permission("view_file".into(), json!({})).await,
+            PermissionDecision::Approved
+        );
+        assert!(b.pending_permission_requests().is_empty(), "no card for a teammate");
+
+        let err = b
+            .dispatch(Command::SetMode {
+                mode: "yolo".to_owned(),
+            })
+            .await
+            .expect_err("a read-only member cannot leave plan");
+        assert!(matches!(err, BackendError::CommandNotSupported { .. }), "{err:?}");
+        b.dispatch(Command::SetMode {
+            mode: READ_ONLY_MODE.to_owned(),
+        })
+        .await
+        .expect("staying on plan is accepted");
+        assert_eq!(b.effective_mode().as_deref(), Some(READ_ONLY_MODE));
     }
 
     #[tokio::test]

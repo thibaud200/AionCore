@@ -15,6 +15,9 @@ pub struct TeamRow {
     pub agents: String,
     pub lead_agent_id: Option<String>,
     pub session_mode: Option<String>,
+    /// `read_only` / `full_access`; NULL for a team created before migration
+    /// 045, which keeps the full access it was created with.
+    pub permission_policy: Option<String>,
     pub agents_version: String,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
@@ -88,6 +91,7 @@ mod tests {
             updated_at: 0,
             project_id: None,
             folder_id: None,
+            permission_policy: None,
         };
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&row.agents).expect("agents should be valid JSON");
         assert!(parsed.is_empty());
