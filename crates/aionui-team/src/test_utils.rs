@@ -68,6 +68,7 @@ impl ITeamRepository for MockTeamRepo {
             project_id: None,
             folder_id: None,
             permission_policy: None,
+            member_modes_before_start: false,
         }))
     }
     async fn update_team(&self, _user_id: &str, _id: &str, _p: &UpdateTeamParams) -> Result<(), DbError> {
@@ -1133,6 +1134,17 @@ pub(crate) mod workspace_harness {
                 .await
         }
 
+        async fn saved_session_mode(&self, conversation_id: &str) -> Result<Option<String>, TeamError> {
+            let extra = self
+                .repo
+                .get_extra(conversation_id)
+                .ok_or_else(|| TeamError::AgentNotFound(conversation_id.to_owned()))?;
+            Ok(extra
+                .get("session_mode")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned))
+        }
+
         async fn get_config_options(&self, conversation_id: &str) -> Result<GetConfigOptionsResponse, TeamError> {
             let extra = self
                 .repo
@@ -1809,9 +1821,11 @@ pub(crate) mod workspace_harness {
                 model: "claude".into(),
                 assistant_id: None,
                 conversation_id: None,
+                read_only: false,
             }],
             workspace: None,
             permission_policy: None,
+            member_modes_before_start: false,
         }
     }
 }

@@ -33,6 +33,7 @@ async fn setup() -> (TaskBoard, aionui_db::Database) {
         project_id: None,
         folder_id: None,
         permission_policy: None,
+        member_modes_before_start: false,
     })
     .await
     .unwrap();

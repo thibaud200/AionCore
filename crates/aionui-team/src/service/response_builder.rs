@@ -14,6 +14,7 @@ impl TeamSessionService {
             assistants: agents,
             leader_assistant_id: team.lead_agent_id.clone(),
             permission_policy: team.permission_policy,
+            member_modes_before_start: team.member_modes_before_start,
             created_at: team.created_at,
             updated_at: team.updated_at,
         })

@@ -674,6 +674,7 @@ fn two_agents() -> Vec<TeamAgent> {
             status: None,
             conversation_type: None,
             cli_path: None,
+            read_only: false,
         },
         TeamAgent {
             slot_id: "worker-1".into(),
@@ -686,6 +687,7 @@ fn two_agents() -> Vec<TeamAgent> {
             status: None,
             conversation_type: None,
             cli_path: None,
+            read_only: false,
         },
     ]
 }
@@ -768,6 +770,7 @@ async fn setup_session_with_turn_recorder_inner(
         created_at: 1000,
         updated_at: 1000,
         permission_policy: aionui_api_types::TeamPermissionPolicy::FullAccess,
+        member_modes_before_start: false,
     };
 
     let session = TeamSession::start(
@@ -827,6 +830,7 @@ async fn setup_session_with_runtime_ports(
         created_at: 1000,
         updated_at: 1000,
         permission_policy: aionui_api_types::TeamPermissionPolicy::FullAccess,
+        member_modes_before_start: false,
     };
 
     let session = TeamSession::start(
@@ -1248,6 +1252,7 @@ async fn s4_dynamic_agent_added_then_finish_propagates() {
         status: None,
         conversation_type: None,
         cli_path: None,
+        read_only: false,
     };
 
     // Insert a recording agent for the new conversation
@@ -1520,6 +1525,7 @@ async fn s7_team_members_reflects_dynamic_roster() {
         status: None,
         conversation_type: None,
         cli_path: None,
+        read_only: false,
     };
     session.add_agent(&new_agent).await;
 

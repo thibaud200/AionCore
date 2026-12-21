@@ -57,6 +57,9 @@ pub struct TeamAgentInput {
     ///
     /// New Team creation requests must omit this field or set it to null/empty.
     pub conversation_id: Option<String>,
+    /// A review-only member: it reads and reports but never edits files or
+    /// runs commands, whatever the team's policy or the leader's mode.
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,6 +72,8 @@ struct TeamAgentInputCompat {
     pub model: String,
     #[serde(default)]
     pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 fn normalize_assistant_id(assistant_id: Option<String>) -> Option<String> {
@@ -93,6 +98,7 @@ impl<'de> Deserialize<'de> for TeamAgentInput {
             model: raw.model,
             assistant_id: Some(assistant_id),
             conversation_id: raw.conversation_id,
+            read_only: raw.read_only,
         })
     }
 }
@@ -152,6 +158,11 @@ pub struct CreateTeamRequest {
     /// ever granted when the caller asks for it.
     #[serde(default)]
     pub permission_policy: Option<TeamPermissionPolicy>,
+    /// Lets the user pick each member's mode in its own conversation before
+    /// the member has started. Off keeps the default: a member's mode can be
+    /// changed only while it runs, or through the leader's mode.
+    #[serde(default)]
+    pub member_modes_before_start: bool,
 }
 
 /// Request body for `PATCH /api/teams/:id/name`.
@@ -622,6 +633,9 @@ pub struct TeamAgentResponse {
     #[serde(default)]
     pub pending_confirmations: usize,
     pub context_reset: TeamContextResetCapability,
+    /// Review-only member (see [`TeamAgentInput::read_only`]).
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// Full team response returned by create, get, and list endpoints.
@@ -640,6 +654,9 @@ pub struct TeamResponse {
     /// Missing in a payload from an older backend: those teams ran with full access.
     #[serde(default = "full_access_policy")]
     pub permission_policy: TeamPermissionPolicy,
+    /// See [`CreateTeamRequest::member_modes_before_start`].
+    #[serde(default)]
+    pub member_modes_before_start: bool,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
 }
@@ -1278,6 +1295,7 @@ mod tests {
                 supported: true,
                 availability: TeamContextResetAvailability::Ready,
             },
+            read_only: false,
         };
         let json = serde_json::to_value(&agent).unwrap();
         assert_eq!(json["slot_id"], "slot-1");
@@ -1314,6 +1332,7 @@ mod tests {
                 supported: true,
                 availability: TeamContextResetAvailability::Dormant,
             },
+            read_only: false,
         };
         let json = serde_json::to_value(&agent).unwrap();
         assert!(json.get("icon").is_none());
@@ -1344,11 +1363,13 @@ mod tests {
                     supported: false,
                     availability: TeamContextResetAvailability::LeaderNotTargetable,
                 },
+                read_only: false,
             }],
             leader_assistant_id: Some("slot-1".into()),
             created_at: 1700000000000,
             updated_at: 1700001000000,
             permission_policy: TeamPermissionPolicy::FullAccess,
+            member_modes_before_start: false,
         };
         let json = serde_json::to_value(&team).unwrap();
         assert_eq!(json["id"], "team-1");
@@ -1372,6 +1393,7 @@ mod tests {
             created_at: 1700000000000,
             updated_at: 1700000000000,
             permission_policy: TeamPermissionPolicy::FullAccess,
+            member_modes_before_start: false,
         };
         let json = serde_json::to_value(&team).unwrap();
         assert!(json.get("leader_assistant_id").is_none());
@@ -1414,6 +1436,7 @@ mod tests {
                     supported: true,
                     availability: TeamContextResetAvailability::Ready,
                 },
+                read_only: false,
             },
         };
         let json = serde_json::to_value(&payload).unwrap();
@@ -1469,6 +1492,7 @@ mod tests {
                 supported: false,
                 availability: TeamContextResetAvailability::LeaderNotTargetable,
             },
+            read_only: false,
         };
         let json = serde_json::to_string(&agent).unwrap();
         let parsed: TeamAgentResponse = serde_json::from_str(&json).unwrap();
@@ -1499,6 +1523,7 @@ mod tests {
                         supported: false,
                         availability: TeamContextResetAvailability::LeaderNotTargetable,
                     },
+                    read_only: false,
                 },
                 TeamAgentResponse {
                     slot_id: "s2".into(),
@@ -1517,12 +1542,14 @@ mod tests {
                         supported: true,
                         availability: TeamContextResetAvailability::Ready,
                     },
+                    read_only: false,
                 },
             ],
             leader_assistant_id: Some("s1".into()),
             created_at: 1000,
             updated_at: 2000,
             permission_policy: TeamPermissionPolicy::FullAccess,
+            member_modes_before_start: false,
         };
         let json = serde_json::to_string(&team).unwrap();
         let parsed: TeamResponse = serde_json::from_str(&json).unwrap();
@@ -1562,6 +1589,7 @@ mod tests {
                     supported: true,
                     availability: TeamContextResetAvailability::Dormant,
                 },
+                read_only: false,
             },
         };
         let json = serde_json::to_string(&payload).unwrap();

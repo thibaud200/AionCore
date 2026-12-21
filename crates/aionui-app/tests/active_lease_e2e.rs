@@ -71,6 +71,7 @@ fn team_agent(slot_id: &str, name: &str, role: TeammateRole, conversation_id: &s
         status: None,
         conversation_type: None,
         cli_path: None,
+        read_only: false,
     }
 }
 
@@ -91,6 +92,7 @@ async fn insert_team(services: &aionui_app::AppServices, user_id: &str, team_id:
         project_id: None,
         folder_id: None,
         permission_policy: None,
+        member_modes_before_start: false,
     })
     .await
     .unwrap();

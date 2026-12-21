@@ -18,6 +18,9 @@ pub struct TeamRow {
     /// `read_only` / `full_access`; NULL for a team created before migration
     /// 045, which keeps the full access it was created with.
     pub permission_policy: Option<String>,
+    /// 1 when the user may pick a member's mode before it starts (migration 046).
+    #[serde(default)]
+    pub member_modes_before_start: bool,
     pub agents_version: String,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
@@ -92,6 +95,7 @@ mod tests {
             project_id: None,
             folder_id: None,
             permission_policy: None,
+            member_modes_before_start: false,
         };
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&row.agents).expect("agents should be valid JSON");
         assert!(parsed.is_empty());

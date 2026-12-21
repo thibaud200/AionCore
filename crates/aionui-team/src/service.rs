@@ -1,4 +1,5 @@
 mod describe_support;
+mod idle_mode;
 mod response_builder;
 pub(crate) mod spawn_support;
 
@@ -9,7 +10,7 @@ use std::sync::{Arc, RwLock, Weak};
 use aionui_ai_agent::{ActiveLeaseRegistry, AgentError, AgentInstance, IWorkerTaskManager, IdleCleanupCoordinator};
 use aionui_api_types::ChatFileRef;
 use aionui_api_types::{
-    AddAgentRequest, AssistantMcpBindingChanged, CreateTeamRequest, GetConfigOptionsResponse,
+    AddAgentRequest, AssistantMcpBindingChanged, ConfigOptionConfirmation, CreateTeamRequest, GetConfigOptionsResponse,
     InterruptTeamAgentRequest, SetConfigOptionRequest, SetConfigOptionResponse, TeamActivityCursor,
     TeamActivityPageResponse, TeamAgentResponse, TeamAgentRuntimeStatus, TeamContextResetAvailability,
     TeamContextResetResponse, TeamContextResetRuntimeStatus, TeamContextResetStatus, TeamInterruptAgentResponse,
@@ -824,6 +825,7 @@ impl TeamSessionService {
             project_id,
             folder_id,
             permission_policy: Some(permission_policy.as_str().to_owned()),
+            member_modes_before_start: req.member_modes_before_start,
         };
         self.repo.create_team(&row).await?;
 
@@ -836,6 +838,7 @@ impl TeamSessionService {
             permission_policy,
             created_at: now,
             updated_at: now,
+            member_modes_before_start: req.member_modes_before_start,
         };
 
         info!(
@@ -1892,7 +1895,79 @@ impl TeamSessionService {
             return Err(Self::member_runtime_starting_error(team_id, member));
         }
 
-        self.conversation_port.get_config_options(conversation_id).await
+        match self.conversation_port.get_config_options(conversation_id).await {
+            Err(TeamError::RuntimeNotReady { .. }) if Self::mode_pickable_before_start(&team, member) => {
+                self.saved_member_mode_options(user_id, member).await
+            }
+            other => other,
+        }
+    }
+
+    /// Whether the user may pick `member`'s mode while it is not running: the
+    /// team was created with that choice, it may edit, and the member is not
+    /// review-only.
+    fn mode_pickable_before_start(team: &Team, member: &TeamAgent) -> bool {
+        team.member_modes_before_start && !team.permission_policy.is_read_only() && !member.read_only
+    }
+
+    /// The mode option of an idle member: the catalog its backend saved at its
+    /// last handshake, with the mode the member will start with as current.
+    async fn saved_member_mode_options(
+        &self,
+        user_id: &str,
+        member: &TeamAgent,
+    ) -> Result<GetConfigOptionsResponse, TeamError> {
+        let metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, &member.backend).await?;
+        let saved_mode = self
+            .conversation_port
+            .saved_session_mode(&member.conversation_id)
+            .await?;
+        let option = metadata.as_ref().and_then(|metadata| {
+            idle_mode::saved_mode_option(
+                metadata.config_options.as_deref(),
+                metadata.available_modes.as_deref(),
+                saved_mode.as_deref(),
+            )
+        });
+        Ok(GetConfigOptionsResponse {
+            config_options: option.into_iter().collect(),
+        })
+    }
+
+    /// Store `value` as the mode an idle member starts with. Only a mode its
+    /// saved catalog lists is accepted.
+    async fn set_member_mode_before_start(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        member: &TeamAgent,
+        value: &str,
+    ) -> Result<SetConfigOptionResponse, TeamError> {
+        let mut options = self.saved_member_mode_options(user_id, member).await?;
+        let Some(option) = options.config_options.first_mut() else {
+            return Err(TeamError::InvalidRequest(format!(
+                "no saved modes for {}: start it once to choose its mode",
+                member.backend
+            )));
+        };
+        let Some(mode) = idle_mode::catalog_value(option, value) else {
+            return Err(TeamError::InvalidRequest(format!(
+                "mode '{value}' is not one of the available modes"
+            )));
+        };
+        self.provisioner().update_session_mode_seed(member, &mode).await?;
+        info!(
+            team_id,
+            slot_id = %member.slot_id,
+            conversation_id = %member.conversation_id,
+            mode = %mode,
+            "Team member mode chosen before start"
+        );
+        option.current_value = Some(mode);
+        Ok(SetConfigOptionResponse {
+            confirmation: ConfigOptionConfirmation::Observed,
+            config_options: Some(options.config_options),
+        })
     }
 
     pub async fn set_conversation_config_option(
@@ -1914,13 +1989,23 @@ impl TeamSessionService {
             return Err(Self::member_runtime_starting_error(team_id, member));
         }
 
-        let options = self.conversation_port.get_config_options(conversation_id).await?;
+        let options = match self.conversation_port.get_config_options(conversation_id).await {
+            Err(TeamError::RuntimeNotReady { .. })
+                if option_id == "mode" && Self::mode_pickable_before_start(&team, member) =>
+            {
+                return self
+                    .set_member_mode_before_start(user_id, team_id, member, request.value.trim())
+                    .await;
+            }
+            other => other?,
+        };
         let is_mode_option = options.config_options.iter().any(|option| {
             option.id == option_id && (option.category.as_deref() == Some("mode") || option.id == "mode")
         });
         // A read-only team's members keep their read-only mode: switching one in
         // its own conversation would reopen writes the team was created without.
-        if is_mode_option && team.permission_policy.is_read_only() {
+        // A review-only member is locked the same way in a full-access team.
+        if is_mode_option && (team.permission_policy.is_read_only() || member.read_only) {
             return Err(TeamError::InvalidRequest(READ_ONLY_TEAM_MODE_LOCKED.to_owned()));
         }
         let is_global_mode = member.role == TeammateRole::Lead && is_mode_option;
@@ -3180,7 +3265,9 @@ impl TeamSessionService {
         // member only when its live options (or stored handshake metadata for
         // an inactive member) advertise it.
         let mut member_modes = Vec::with_capacity(team.agents.len());
-        for agent in &team.agents {
+        // A review-only member keeps its read-only mode: the leader's mode,
+        // full access included, never reaches it.
+        for agent in team.agents.iter().filter(|agent| !agent.read_only) {
             let instance = self.task_manager.get_task(&agent.conversation_id);
             let metadata = if is_team_full_auto_mode(&mode) || instance.is_none() {
                 cli_backend_metadata(&self.agent_metadata_repo, user_id, &agent.backend).await?
@@ -3648,6 +3735,7 @@ mod tests {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    read_only: false,
                 },
                 aionui_api_types::TeamAgentInput {
                     name: "Worker".into(),
@@ -3656,10 +3744,12 @@ mod tests {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    read_only: false,
                 },
             ],
             workspace: None,
             permission_policy: None,
+            member_modes_before_start: false,
         }
     }
 
@@ -3672,6 +3762,7 @@ mod tests {
             model: "claude-sonnet".into(),
             assistant_id: None,
             conversation_id: None,
+            read_only: false,
         });
         request
     }
@@ -5100,6 +5191,7 @@ mod tests {
                                 model: format!("{lead_backend}-model"),
                                 assistant_id: None,
                                 conversation_id: None,
+                                read_only: false,
                             },
                             aionui_api_types::TeamAgentInput {
                                 name: "Antigravity".to_owned(),
@@ -5108,10 +5200,12 @@ mod tests {
                                 model: "gemini-model".to_owned(),
                                 assistant_id: None,
                                 conversation_id: None,
+                                read_only: false,
                             },
                         ],
                         workspace: None,
                         permission_policy: Some(TeamPermissionPolicy::FullAccess),
+                        member_modes_before_start: false,
                     },
                 )
                 .await
@@ -5471,5 +5565,222 @@ mod tests {
             .expect_err("team config options must reject cross-user access");
 
         assert!(matches!(err, crate::error::TeamError::TeamNotFound(_)));
+    }
+
+    // ── Review-only members and modes picked before start ──────────────────
+
+    use super::{READ_ONLY_TEAM_MODE_LOCKED, TeamSessionService};
+    use crate::test_utils::workspace_harness::{FullMockTeamRepo, MockConversationRepo};
+    use crate::types::Team;
+    use aionui_api_types::{TeamAgentResponse, TeamResponse};
+
+    const CODEX_SAVED_CONFIG: &str = r#"[{"id":"mode","category":"mode","type":"select","currentValue":"full-access","options":[{"value":"read-only","name":"Read Only"},{"value":"auto","name":"Default"},{"value":"full-access","name":"Full Access"}]}]"#;
+
+    fn member_input(name: &str, role: &str, backend: &str, read_only: bool) -> aionui_api_types::TeamAgentInput {
+        aionui_api_types::TeamAgentInput {
+            name: name.to_owned(),
+            role: role.to_owned(),
+            backend: Some(backend.to_owned()),
+            model: format!("{backend}-model"),
+            assistant_id: None,
+            conversation_id: None,
+            read_only,
+        }
+    }
+
+    /// A full-access team: a claude lead and a codex teammate.
+    async fn claude_and_codex_team(
+        codex_review_only: bool,
+        member_modes_before_start: bool,
+    ) -> (
+        Arc<TeamSessionService>,
+        Arc<FullMockTeamRepo>,
+        Arc<MockConversationRepo>,
+        TeamResponse,
+    ) {
+        let mut codex = agent_metadata_row("codex", Some("agent-full-access"));
+        codex.config_options = Some(CODEX_SAVED_CONFIG.to_owned());
+        let claude = agent_metadata_row("claude", Some("bypassPermissions"));
+        let metadata_repo: Arc<dyn IAgentMetadataRepository> =
+            Arc::new(RowsAgentMetadataRepo::new(vec![claude, codex]));
+        let task_manager: Arc<dyn IWorkerTaskManager> = Arc::new(StaticTaskManager::new(HashMap::new()));
+        let (svc, repo, _task_manager, conv_repo, _) =
+            setup_with_agent_metadata_repo_and_task_manager(metadata_repo, task_manager);
+        let created = svc
+            .create_team(
+                "user-test",
+                aionui_api_types::CreateTeamRequest {
+                    name: "Review".to_owned(),
+                    agents: vec![
+                        member_input("Lead", "lead", "claude", false),
+                        member_input("Codex", "teammate", "codex", codex_review_only),
+                    ],
+                    workspace: None,
+                    permission_policy: Some(TeamPermissionPolicy::FullAccess),
+                    member_modes_before_start,
+                },
+            )
+            .await
+            .unwrap();
+        (svc, repo, conv_repo, created)
+    }
+
+    fn member<'a>(team: &'a TeamResponse, backend: &str) -> &'a TeamAgentResponse {
+        team.assistants
+            .iter()
+            .find(|agent| agent.backend == backend)
+            .expect("member")
+    }
+
+    #[tokio::test]
+    async fn a_review_only_member_runs_read_only_in_a_full_access_team() {
+        let (_svc, repo, conv_repo, created) = claude_and_codex_team(true, false).await;
+        let lead = member(&created, "claude");
+        let codex = member(&created, "codex");
+        assert!(codex.read_only);
+        assert!(!lead.read_only);
+
+        let codex_extra = conv_repo.get_extra(&codex.conversation_id).unwrap();
+        assert_eq!(codex_extra["team_permission_policy"], "read_only");
+        assert_eq!(codex_extra["session_mode"], "read-only");
+        let lead_extra = conv_repo.get_extra(&lead.conversation_id).unwrap();
+        assert_eq!(lead_extra["team_permission_policy"], "full_access");
+        assert_eq!(lead_extra["session_mode"], "bypassPermissions");
+
+        // The flag survives in the stored roster, so a rebuilt member keeps it.
+        let row = repo.get_team("user-test", &created.id).await.unwrap().unwrap();
+        let team = Team::from_row(&row).unwrap();
+        let stored = team.agents.iter().find(|agent| agent.backend == "codex").unwrap();
+        assert!(stored.read_only);
+        assert!(!team.member_modes_before_start);
+    }
+
+    #[tokio::test]
+    async fn the_leaders_mode_never_reaches_a_review_only_member() {
+        let (svc, _repo, conv_repo, created) = claude_and_codex_team(true, false).await;
+        let codex = member(&created, "codex");
+
+        svc.set_session_mode("user-test", &created.id, "bypassPermissions")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            conv_repo.get_extra(&codex.conversation_id).unwrap()["session_mode"],
+            "read-only"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_review_only_members_own_mode_is_locked() {
+        let (svc, _repo, _conv_repo, created) = claude_and_codex_team(true, false).await;
+        let codex = member(&created, "codex");
+
+        let err = svc
+            .set_conversation_config_option(
+                "user-test",
+                &created.id,
+                &codex.conversation_id,
+                "mode",
+                SetConfigOptionRequest {
+                    value: "default".to_owned(),
+                },
+            )
+            .await
+            .expect_err("a review-only member keeps its mode");
+        assert!(
+            matches!(&err, TeamError::InvalidRequest(message) if message == READ_ONLY_TEAM_MODE_LOCKED),
+            "{err:?}"
+        );
+    }
+
+    fn mark_idle(conv_repo: &MockConversationRepo, conversation_id: &str) {
+        let mut extra = conv_repo.get_extra(conversation_id).unwrap();
+        extra["runtime_not_ready"] = serde_json::Value::Bool(true);
+        conv_repo.set_extra(conversation_id, extra);
+    }
+
+    #[tokio::test]
+    async fn an_idle_members_modes_come_from_its_saved_catalog_when_the_team_allows_it() {
+        let (svc, repo, conv_repo, created) = claude_and_codex_team(false, true).await;
+        assert!(created.member_modes_before_start);
+        let row = repo.get_team("user-test", &created.id).await.unwrap().unwrap();
+        assert!(row.member_modes_before_start);
+        let codex = member(&created, "codex");
+        mark_idle(&conv_repo, &codex.conversation_id);
+
+        let options = svc
+            .get_conversation_config_options("user-test", &created.id, &codex.conversation_id)
+            .await
+            .unwrap();
+        let [mode] = options.config_options.as_slice() else {
+            panic!("one mode option: {options:?}");
+        };
+        let values: Vec<_> = mode.options.iter().map(|option| option.value.as_str()).collect();
+        assert_eq!(values, ["read-only", "auto", "full-access"]);
+        // The seed is codex's canonical full-access id; the catalog spells it `full-access`.
+        assert_eq!(mode.current_value.as_deref(), Some("full-access"));
+    }
+
+    #[tokio::test]
+    async fn an_idle_members_mode_choice_is_its_start_mode() {
+        let (svc, _repo, conv_repo, created) = claude_and_codex_team(false, true).await;
+        let codex = member(&created, "codex");
+        mark_idle(&conv_repo, &codex.conversation_id);
+
+        let response = svc
+            .set_conversation_config_option(
+                "user-test",
+                &created.id,
+                &codex.conversation_id,
+                "mode",
+                SetConfigOptionRequest {
+                    value: "auto".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.confirmation, ConfigOptionConfirmation::Observed);
+        let options = response.config_options.expect("options");
+        assert_eq!(options[0].current_value.as_deref(), Some("auto"));
+        assert_eq!(
+            conv_repo.get_extra(&codex.conversation_id).unwrap()["session_mode"],
+            "auto"
+        );
+
+        let err = svc
+            .set_conversation_config_option(
+                "user-test",
+                &created.id,
+                &codex.conversation_id,
+                "mode",
+                SetConfigOptionRequest {
+                    value: "bypassPermissions".to_owned(),
+                },
+            )
+            .await
+            .expect_err("a mode the catalog does not list is refused");
+        assert!(
+            matches!(&err, TeamError::InvalidRequest(message) if message.contains("not one of the available modes")),
+            "{err:?}"
+        );
+        assert_eq!(
+            conv_repo.get_extra(&codex.conversation_id).unwrap()["session_mode"],
+            "auto"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_members_mode_stays_closed_by_default_and_for_a_reviewer() {
+        for (review_only, allowed) in [(false, false), (true, true)] {
+            let (svc, _repo, conv_repo, created) = claude_and_codex_team(review_only, allowed).await;
+            let codex = member(&created, "codex");
+            mark_idle(&conv_repo, &codex.conversation_id);
+
+            let err = svc
+                .get_conversation_config_options("user-test", &created.id, &codex.conversation_id)
+                .await
+                .expect_err("not pickable before start");
+            assert!(matches!(err, TeamError::RuntimeNotReady { .. }), "{err:?}");
+        }
     }
 }
