@@ -1072,6 +1072,13 @@ impl ClaudeSessionBackend {
     /// the controller's slot. Only reached when `idle_ttl` is set AND the slot was
     /// suspended (a test backend has no spawner → never enabled).
     async fn wake_handle(&self) -> Result<ProcHandle, BackendError> {
+        // The respawn re-reads the spawn-time `--permission-mode`, and its init frame
+        // overwrites the observed mode: keep the mode in force before the sleep.
+        let mode_before_sleep = self
+            .current_mode_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         // Read the SHARED slot, not an open-time snapshot: after a fork (or any
         // claude-side id rotation) `sniff_init` updated it to the sid claude
         // actually reported — resuming a stale id would re-fork / resurrect the
@@ -1109,6 +1116,7 @@ impl ClaudeSessionBackend {
         // is no longer in `wake.extra_args` either. Reads the shared slot, so a
         // mid-session switch is what gets re-applied, not the open-time pick.
         self.apply_desired_model().await;
+        self.reapply_mode(mode_before_sleep).await;
         Ok(ProcHandle::new(reader, io))
     }
 
@@ -1458,6 +1466,26 @@ impl ClaudeSessionBackend {
     /// switched model (LIVE-PROBED 2.1.231) and there is no window where a turn runs on
     /// the default model. Best-effort like `request_initialize` — a write failure leaves
     /// the run on the default model, which `reconcile_init_model` then reports.
+    /// Re-apply, after a respawn, the permission mode switched to at runtime. The
+    /// process relaunches with the mode it was first spawned with, so a member
+    /// switched to full access asked again after its idle sleep.
+    async fn reapply_mode(&self, mode: Option<String>) {
+        let Some(mode) = mode else {
+            return;
+        };
+        if let Err(e) = self
+            .write_or_queue_control(serde_json::json!({ "subtype": "set_permission_mode", "mode": mode }))
+            .await
+        {
+            tracing::warn!(
+                session_id = %self.session_id,
+                mode = %mode,
+                error = %e,
+                "claude set_permission_mode write failed after respawn — the run keeps its spawn-time mode"
+            );
+        }
+    }
+
     async fn apply_desired_model(&self) {
         let Some(model) = self.desired_model.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
             return;
@@ -5793,6 +5821,21 @@ mod tests {
         assert!(
             written.contains("set_model") && written.contains("haiku"),
             "the selection must reach the wire as set_model, got: {written}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_runtime_mode_is_reapplied_after_a_respawn() {
+        let fake = FakeAgentIo::never_exits(Vec::new());
+        let captured = fake.captured_stdin();
+        let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
+
+        backend.reapply_mode(Some("bypassPermissions".into())).await;
+
+        let written = poll_captured(&captured, |s| s.contains("set_permission_mode")).await;
+        assert!(
+            written.contains(r#""subtype":"set_permission_mode""#) && written.contains(r#""mode":"bypassPermissions""#),
+            "the mode in force before the sleep must reach the wire, got: {written}"
         );
     }
 

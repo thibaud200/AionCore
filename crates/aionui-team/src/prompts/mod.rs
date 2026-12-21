@@ -20,6 +20,18 @@ const READ_ONLY_LEAD_AGY_HINT: &str = "A teammate running on Antigravity (Gemini
 but may be unable to list or search folders here. When you give it work, include the exact full path \
 of every file it should read, and send it any path it asks for.";
 
+/// Added for the leader: codex has no file-reading tool, so a leader that
+/// forbids commands, as the notice suggests, leaves it unable to read anything
+/// (seen in a real read-only team, codex-cli 0.179.0).
+const READ_ONLY_LEAD_CODEX_HINT: &str = "A teammate running on Codex reads and searches files only through \
+shell commands, and its sandbox refuses every write. Never tell it not to run commands: ask it to run only \
+commands that read or search.";
+
+/// Added for a codex member: the plain notice would forbid its only way to read.
+const READ_ONLY_CODEX_HINT: &str = "You read files through shell commands, so commands that only read or \
+search the workspace are allowed for you, even if a task says not to run commands. Your sandbox refuses \
+every write: do not try commands that change files, run the project's code or install anything.";
+
 /// The read-only notice for one member.
 ///
 /// An agy member reaches its team through a shell command, so the plain notice
@@ -28,10 +40,15 @@ of every file it should read, and send it any path it asks for.";
 /// in this shape, so the shape is spelled out here. On Windows the JSON is piped
 /// because PowerShell 5.1 strips the quotes of a `--json` argument.
 pub fn read_only_team_notice(role: TeammateRole, backend: &str, transport: TeamToolTransport) -> String {
-    let notice = match role {
-        TeammateRole::Lead => format!("{READ_ONLY_TEAM_NOTICE}\n\n{READ_ONLY_LEAD_AGY_HINT}"),
+    let mut notice = match role {
+        TeammateRole::Lead => {
+            format!("{READ_ONLY_TEAM_NOTICE}\n\n{READ_ONLY_LEAD_AGY_HINT}\n\n{READ_ONLY_LEAD_CODEX_HINT}")
+        }
         TeammateRole::Teammate => READ_ONLY_TEAM_NOTICE.to_owned(),
     };
+    if backend == "codex" {
+        notice = format!("{notice}\n\n{READ_ONLY_CODEX_HINT}");
+    }
     if backend != "antigravity" || transport != TeamToolTransport::CliAssumed {
         return notice;
     }
@@ -536,6 +553,22 @@ mod tests {
                 "{backend}"
             );
         }
+    }
+
+    #[test]
+    fn a_codex_member_may_read_through_commands_and_the_leader_knows_it() {
+        let allowed = "commands that only read or search the workspace are allowed for you";
+        let codex = read_only_team_notice(TeammateRole::Teammate, "codex", TeamToolTransport::Mcp);
+        assert!(codex.starts_with(READ_ONLY_TEAM_NOTICE));
+        assert!(codex.contains(allowed), "{codex}");
+        let claude_lead = read_only_team_notice(TeammateRole::Lead, "claude", TeamToolTransport::Mcp);
+        assert!(
+            claude_lead.contains("Never tell it not to run commands"),
+            "{claude_lead}"
+        );
+        assert!(!claude_lead.contains(allowed), "{claude_lead}");
+        let codex_lead = read_only_team_notice(TeammateRole::Lead, "codex", TeamToolTransport::Mcp);
+        assert!(codex_lead.contains(allowed), "{codex_lead}");
     }
 
     #[test]
