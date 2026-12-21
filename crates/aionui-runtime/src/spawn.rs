@@ -366,6 +366,7 @@ fn resolve_program(program: &OsStr) -> OsString {
 mod tests {
     use super::*;
     use crate::ResolvedCommand;
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     #[tokio::test]
@@ -444,6 +445,7 @@ mod tests {
         assert!(status.success());
     }
 
+    #[cfg_attr(windows, ignore = "std renders `cd`/`env` in Command Debug only on Unix")]
     #[test]
     fn resolved_command_builder_applies_prefix_and_env() {
         let resolved = ResolvedCommand {
@@ -461,6 +463,7 @@ mod tests {
         assert!(preview.contains("NO_COLOR=\"1\"") || preview.contains("NO_COLOR=1"));
     }
 
+    #[cfg_attr(windows, ignore = "std renders `cd`/`env` in Command Debug only on Unix")]
     #[test]
     fn display_renders_shell_style_command() {
         let mut b = Builder::new("/usr/local/bin/node");

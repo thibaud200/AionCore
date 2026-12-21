@@ -1050,7 +1050,17 @@ async fn replace_existing_path(path: &Path) -> Result<(), ExtensionError> {
         Err(e) => return Err(e.into()),
     };
 
-    if metadata.file_type().is_symlink() || metadata.is_file() {
+    // On Windows a directory link (the junction `create_symlink` makes, or a
+    // directory symlink) is removed with `RemoveDirectory`: `remove_file`
+    // refuses it, which made importing over a dangling skill link fail there.
+    #[cfg(windows)]
+    let is_dir_link = std::os::windows::fs::FileTypeExt::is_symlink_dir(&metadata.file_type());
+    #[cfg(not(windows))]
+    let is_dir_link = false;
+
+    if is_dir_link {
+        tokio::fs::remove_dir(path).await?;
+    } else if metadata.file_type().is_symlink() || metadata.is_file() {
         tokio::fs::remove_file(path).await?;
     } else {
         tokio::fs::remove_dir_all(path).await?;

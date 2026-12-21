@@ -410,13 +410,16 @@ mod tests {
 
         let missing = dir.path().join("does-not-exist.exe");
         match prepare_wrapper_body(&missing) {
-            Ok(None) => assert!(
-                !cfg!(windows),
-                "windows must not prepare a wrapper for a missing binary"
-            ),
+            Ok(None) => {
+                if cfg!(windows) {
+                    panic!("windows must not prepare a wrapper for a missing binary");
+                }
+            }
             Ok(Some(_)) => panic!("a missing binary must never produce a wrapper"),
             Err(e) => {
-                assert!(cfg!(windows), "only windows canonicalizes: {e}");
+                if !cfg!(windows) {
+                    panic!("only windows canonicalizes: {e}");
+                }
                 assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
             }
         }

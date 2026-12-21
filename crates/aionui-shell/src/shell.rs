@@ -383,6 +383,9 @@ mod tests {
         assert_eq!(args.last().unwrap(), "");
     }
 
+    // `Url::from_file_path` only accepts a Unix path on Unix; this Linux-only
+    // command is never built on Windows, where the path has no drive.
+    #[cfg_attr(windows, ignore = "a Unix path is not absolute for Url::from_file_path on Windows")]
     #[test]
     fn linux_show_item_percent_encodes_spaces_in_uri() {
         let path = Path::new("/home/user/My Downloads/AionUi.deb");

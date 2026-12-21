@@ -57,18 +57,26 @@ mod tests {
         let node_root = root.path().join("node-a");
         let npm_root = root.path().join("node-b");
 
-        std::fs::create_dir_all(node_root.join("bin")).unwrap();
-        std::fs::create_dir_all(npm_root.join("bin")).unwrap();
-        std::fs::write(node_root.join("bin/node"), b"").unwrap();
-        std::fs::write(node_root.join("bin/npx"), b"").unwrap();
-        std::fs::write(npm_root.join("bin/npm"), b"").unwrap();
+        // Each platform's own layout: `bin/node` on Unix, `node.exe` at the root
+        // on Windows (see `derive_runtime_root`).
+        #[cfg(unix)]
+        let (node, npm, npx) = (
+            node_root.join("bin").join("node"),
+            npm_root.join("bin").join("npm"),
+            node_root.join("bin").join("npx"),
+        );
+        #[cfg(windows)]
+        let (node, npm, npx) = (
+            node_root.join("node.exe"),
+            npm_root.join("npm.cmd"),
+            node_root.join("npx.cmd"),
+        );
+        for file in [&node, &npm, &npx] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"").unwrap();
+        }
 
-        let err = validate_same_root(
-            &node_root.join("bin/node"),
-            &npm_root.join("bin/npm"),
-            &node_root.join("bin/npx"),
-        )
-        .unwrap_err();
+        let err = validate_same_root(&node, &npm, &npx).unwrap_err();
 
         assert!(err.to_string().contains("same runtime root"));
     }

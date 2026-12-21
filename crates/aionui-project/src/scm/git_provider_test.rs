@@ -11,12 +11,15 @@ use super::super::trash_sink::TrashSink;
 use super::*;
 
 /// Committer identity for test commits: repo-local config, so a machine without
-/// a global git identity still runs the suite.
+/// a global git identity still runs the suite. `core.autocrlf` is pinned off for
+/// the same reason: a Windows machine with `core.autocrlf=true` in its global
+/// config would otherwise check restored files out as CRLF.
 fn init_repo(dir: &Path) -> Repository {
     let repo = Repository::init(dir).expect("init repo");
     let mut cfg = repo.config().expect("config");
     cfg.set_str("user.name", "scm test").expect("set name");
     cfg.set_str("user.email", "scm@test.local").expect("set email");
+    cfg.set_bool("core.autocrlf", false).expect("set autocrlf");
     repo
 }
 
