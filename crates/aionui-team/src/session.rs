@@ -1886,6 +1886,10 @@ impl TeamSession {
         self.scheduler.update_agent_model(slot_id, model).await
     }
 
+    pub async fn update_agent_read_only(&self, slot_id: &str, read_only: bool) -> Result<(), TeamError> {
+        self.scheduler.update_agent_read_only(slot_id, read_only).await
+    }
+
     /// Spawn a new teammate at the Lead's request (backing of `team_spawn_agent`).
     ///
     /// Validation chain mirrors the assistant-first team contract:

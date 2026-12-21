@@ -1904,10 +1904,54 @@ impl TeamSessionService {
     }
 
     /// Whether the user may pick `member`'s mode while it is not running: the
-    /// team was created with that choice, it may edit, and the member is not
-    /// review-only.
+    /// team may edit, and it was created with that choice — which is also the
+    /// only way a member was marked read-only, so such a member stays pickable
+    /// (picking its mode releases it from read-only).
     fn mode_pickable_before_start(team: &Team, member: &TeamAgent) -> bool {
-        team.member_modes_before_start && !team.permission_policy.is_read_only() && !member.read_only
+        (team.member_modes_before_start || member.read_only) && !team.permission_policy.is_read_only()
+    }
+
+    /// Persist a member's read-only mark on the roster and in the live session,
+    /// so the next attach stamps the matching permission policy.
+    async fn set_member_read_only(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        slot_id: &str,
+        read_only: bool,
+    ) -> Result<(), TeamError> {
+        let lock = self
+            .add_agent_locks
+            .entry(team_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _guard = lock.lock().await;
+        let mut team = self.load_owned_team(user_id, team_id).await?;
+        let agent = team
+            .agents
+            .iter_mut()
+            .find(|agent| agent.slot_id == slot_id)
+            .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
+        agent.read_only = read_only;
+        let conversation_id = agent.conversation_id.clone();
+        self.repo
+            .update_team(
+                user_id,
+                team_id,
+                &UpdateTeamParams {
+                    agents: Some(serde_json::to_string(&team.agents)?),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if let Some(session) = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session)) {
+            session.update_agent_read_only(slot_id, read_only).await?;
+        }
+        info!(
+            team_id,
+            slot_id, conversation_id, read_only, "Team member read-only mark changed"
+        );
+        Ok(())
     }
 
     /// The mode option of an idle member: the catalog its backend saved at its
@@ -1993,9 +2037,15 @@ impl TeamSessionService {
             Err(TeamError::RuntimeNotReady { .. })
                 if option_id == "mode" && Self::mode_pickable_before_start(&team, member) =>
             {
-                return self
+                let response = self
                     .set_member_mode_before_start(user_id, team_id, member, request.value.trim())
-                    .await;
+                    .await?;
+                // The user chose this member's mode: it no longer starts read-only.
+                if member.read_only {
+                    self.set_member_read_only(user_id, team_id, &member.slot_id, false)
+                        .await?;
+                }
+                return Ok(response);
             }
             other => other?,
         };
@@ -2004,9 +2054,27 @@ impl TeamSessionService {
         });
         // A read-only team's members keep their read-only mode: switching one in
         // its own conversation would reopen writes the team was created without.
-        // A review-only member is locked the same way in a full-access team.
-        if is_mode_option && (team.permission_policy.is_read_only() || member.read_only) {
+        if is_mode_option && team.permission_policy.is_read_only() {
             return Err(TeamError::InvalidRequest(READ_ONLY_TEAM_MODE_LOCKED.to_owned()));
+        }
+        // A member marked read-only in a full-access team is released when the
+        // user picks its mode (the mark is a starting choice, not a lock). Its
+        // session enforces read-only from the policy stamped at attach, so the
+        // runtime is rebuilt under the team's policy before the switch.
+        if is_mode_option && member.read_only {
+            let slot_id = member.slot_id.clone();
+            self.set_member_read_only(user_id, team_id, &slot_id, false).await?;
+            if let Err(error) = self.restart_agent_runtime(user_id, team_id, &slot_id).await {
+                warn!(
+                    team_id,
+                    slot_id,
+                    conversation_id,
+                    error = %error,
+                    "read-only member could not be rebuilt; keeping it read-only"
+                );
+                self.set_member_read_only(user_id, team_id, &slot_id, true).await?;
+                return Err(error);
+            }
         }
         let is_global_mode = member.role == TeammateRole::Lead && is_mode_option;
         if is_global_mode
@@ -5671,8 +5739,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_review_only_members_own_mode_is_locked() {
-        let (svc, _repo, _conv_repo, created) = claude_and_codex_team(true, false).await;
+    async fn a_running_read_only_member_stays_read_only_when_it_cannot_be_rebuilt() {
+        // Picking a running read-only member's mode releases it only through a
+        // rebuild under the team's policy. With no live team session the
+        // rebuild cannot happen, so the mark is put back and the error returned.
+        let (svc, repo, _conv_repo, created) = claude_and_codex_team(true, true).await;
         let codex = member(&created, "codex");
 
         let err = svc
@@ -5686,10 +5757,47 @@ mod tests {
                 },
             )
             .await
-            .expect_err("a review-only member keeps its mode");
-        assert!(
-            matches!(&err, TeamError::InvalidRequest(message) if message == READ_ONLY_TEAM_MODE_LOCKED),
-            "{err:?}"
+            .expect_err("no session to rebuild the member in");
+        assert!(matches!(err, TeamError::RuntimeNotReady { .. }), "{err:?}");
+        assert!(stored_read_only(&repo, &created.id, &codex.slot_id).await);
+    }
+
+    async fn stored_read_only(repo: &FullMockTeamRepo, team_id: &str, slot_id: &str) -> bool {
+        let row = repo.get_team("user-test", team_id).await.unwrap().unwrap();
+        let agents: Vec<serde_json::Value> = serde_json::from_str(&row.agents).unwrap();
+        let agent = agents.iter().find(|agent| agent["slot_id"] == slot_id).expect("slot");
+        agent["read_only"].as_bool().unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn an_idle_read_only_members_mode_choice_releases_it() {
+        let (svc, repo, conv_repo, created) = claude_and_codex_team(true, true).await;
+        let codex = member(&created, "codex");
+        assert!(stored_read_only(&repo, &created.id, &codex.slot_id).await);
+        mark_idle(&conv_repo, &codex.conversation_id);
+
+        let response = svc
+            .set_conversation_config_option(
+                "user-test",
+                &created.id,
+                &codex.conversation_id,
+                "mode",
+                SetConfigOptionRequest {
+                    value: "auto".to_owned(),
+                },
+            )
+            .await
+            .expect("the read-only mark is a starting choice, not a lock");
+        assert_eq!(
+            response.config_options.expect("options")[0].current_value.as_deref(),
+            Some("auto")
+        );
+        assert!(!stored_read_only(&repo, &created.id, &codex.slot_id).await);
+        let team = svc.get_team("user-test", &created.id).await.unwrap();
+        assert!(!member(&team, "codex").read_only);
+        assert_eq!(
+            conv_repo.get_extra(&codex.conversation_id).unwrap()["session_mode"],
+            "auto"
         );
     }
 
@@ -5770,17 +5878,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_idle_members_mode_stays_closed_by_default_and_for_a_reviewer() {
-        for (review_only, allowed) in [(false, false), (true, true)] {
-            let (svc, _repo, conv_repo, created) = claude_and_codex_team(review_only, allowed).await;
-            let codex = member(&created, "codex");
-            mark_idle(&conv_repo, &codex.conversation_id);
+    async fn an_idle_members_mode_stays_closed_by_default() {
+        let (svc, _repo, conv_repo, created) = claude_and_codex_team(false, false).await;
+        let codex = member(&created, "codex");
+        mark_idle(&conv_repo, &codex.conversation_id);
 
-            let err = svc
-                .get_conversation_config_options("user-test", &created.id, &codex.conversation_id)
-                .await
-                .expect_err("not pickable before start");
-            assert!(matches!(err, TeamError::RuntimeNotReady { .. }), "{err:?}");
-        }
+        let err = svc
+            .get_conversation_config_options("user-test", &created.id, &codex.conversation_id)
+            .await
+            .expect_err("not pickable before start");
+        assert!(matches!(err, TeamError::RuntimeNotReady { .. }), "{err:?}");
     }
 }
