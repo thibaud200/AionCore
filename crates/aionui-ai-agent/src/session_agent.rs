@@ -1101,6 +1101,18 @@ impl SessionAgentTask {
         // catalog that omits `value` rejects. Other option ids (effort/thought_level)
         // are validated by the backend itself (claude effort catalog check).
         let caps = self.backend.capabilities();
+        // The team's full-access choice reaches a codex member as the canonical
+        // `agent-full-access`, but codex's live catalog lists the same tier as the
+        // legacy `full-access`: switching a running member was refused ("mode
+        // 'agent-full-access' is not one of the available modes", seen live). Use the
+        // catalog's own spelling of that tier when only the other one is listed.
+        let aligned_mode;
+        let value = if option_id == "mode" {
+            aligned_mode = align_full_access_mode(value, caps.available_modes.iter().map(|m| m.id.as_str()));
+            aligned_mode.as_str()
+        } else {
+            value
+        };
         // A NON-empty catalog that omits `value` is the only rejection case (empty
         // catalog = permissive, per the comment above). `known` = catalog carries value.
         let invalid = |catalog_has_value: bool, catalog_empty: bool| !catalog_empty && !catalog_has_value;
@@ -2606,6 +2618,21 @@ fn read_only_pre_approved_tools(backend_label: &str) -> Vec<String> {
         "antigravity" | "codex" => names.map(|name| format!("{TEAM_MCP_SERVER_NAME}/{name}")).collect(),
         _ => Vec::new(),
     }
+}
+
+/// The catalog's spelling of the full-access tier for `value`: `agent-full-access`
+/// (canonical) and `full-access` (legacy) name the same codex tier. Any other value,
+/// or a catalog that already lists `value` or lists neither, keeps `value`.
+fn align_full_access_mode<'a>(value: &str, catalog: impl Iterator<Item = &'a str> + Clone) -> String {
+    const SAME_TIER: [&str; 2] = ["agent-full-access", "full-access"];
+    let value = value.trim();
+    if !SAME_TIER.contains(&value) || catalog.clone().any(|id| id == value) {
+        return value.to_owned();
+    }
+    catalog
+        .into_iter()
+        .find(|id| SAME_TIER.contains(id))
+        .map_or_else(|| value.to_owned(), str::to_owned)
 }
 
 /// The team tools a member runs without asking. A read-only member gets them on
@@ -5436,6 +5463,35 @@ mod build_mapping_tests {
         assert!(agy.contains(&format!("{TEAM_MCP_SERVER_NAME}/team_send_message")));
         assert_eq!(read_only_pre_approved_tools("codex"), agy);
         assert!(read_only_pre_approved_tools("opencode").is_empty());
+    }
+
+    #[test]
+    fn the_full_access_choice_uses_the_catalogs_own_spelling() {
+        let codex = ["read-only", "auto", "full-access"];
+        assert_eq!(
+            align_full_access_mode("agent-full-access", codex.iter().copied()),
+            "full-access"
+        );
+        assert_eq!(
+            align_full_access_mode("full-access", codex.iter().copied()),
+            "full-access"
+        );
+        let canonical = ["auto", "agent-full-access"];
+        assert_eq!(
+            align_full_access_mode("full-access", canonical.iter().copied()),
+            "agent-full-access"
+        );
+        assert_eq!(
+            align_full_access_mode("agent-full-access", canonical.iter().copied()),
+            "agent-full-access"
+        );
+        // Other modes and catalogs without that tier are left alone.
+        assert_eq!(align_full_access_mode("auto", codex.iter().copied()), "auto");
+        let claude = ["default", "bypassPermissions"];
+        assert_eq!(
+            align_full_access_mode("agent-full-access", claude.iter().copied()),
+            "agent-full-access"
+        );
     }
 
     #[test]
