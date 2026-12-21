@@ -694,6 +694,9 @@ pub(crate) mod workspace_harness {
             if let Some(ref session_mode) = params.session_mode {
                 team.session_mode = Some(session_mode.clone());
             }
+            if let Some(ref permission_policy) = params.permission_policy {
+                team.permission_policy = Some(permission_policy.clone());
+            }
             team.updated_at = now_ms();
             Ok(())
         }

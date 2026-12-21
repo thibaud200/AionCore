@@ -733,6 +733,40 @@ impl TeamAgentProvisioner {
             })
     }
 
+    /// Re-stamp a member's permission policy and start mode after its team's
+    /// policy changed, so its next attach comes up under the new policy. The
+    /// start mode is the one a member gets at creation under that policy: its
+    /// backend's read-only mode, or the team's mode (full-auto by default).
+    pub(crate) async fn reseed_member_permission(
+        &self,
+        user_id: &str,
+        agent: &TeamAgent,
+        team_policy: TeamPermissionPolicy,
+        team_mode: Option<&str>,
+    ) -> Result<(), TeamError> {
+        let policy = member_policy(team_policy, agent.read_only);
+        let cli_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, &agent.backend).await?;
+        let agent_type = agent_type_for_backend(cli_metadata.as_ref(), &agent.backend)?;
+        let mode = if policy.is_read_only() {
+            team_session_mode_for_backend(&agent.backend, agent_type, cli_metadata.as_ref(), policy)
+        } else {
+            inherited_team_mode_for_backend(team_mode, &agent.backend, agent_type, cli_metadata.as_ref())
+        };
+        self.conversation_port
+            .patch_runtime_config(
+                &agent.conversation_id,
+                serde_json::json!({ "team_permission_policy": policy.as_str() }),
+            )
+            .await
+            .map_err(|e| {
+                TeamError::InvalidRequest(format!(
+                    "failed to persist permission policy for {}: {e}",
+                    agent.slot_id
+                ))
+            })?;
+        self.update_session_mode_seed(agent, &mode).await
+    }
+
     pub(crate) async fn update_session_mode_seed(&self, agent: &TeamAgent, mode: &str) -> Result<(), TeamError> {
         self.conversation_port
             .patch_runtime_config(&agent.conversation_id, serde_json::json!({ "session_mode": mode }))

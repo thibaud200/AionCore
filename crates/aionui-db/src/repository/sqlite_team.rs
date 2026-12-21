@@ -105,6 +105,9 @@ impl ITeamRepository for SqliteTeamRepository {
         if params.folder_id.is_some() {
             set_clauses.push("folder_id = ?");
         }
+        if params.permission_policy.is_some() {
+            set_clauses.push("permission_policy = ?");
+        }
 
         if set_clauses.is_empty() {
             return Ok(());
@@ -137,6 +140,9 @@ impl ITeamRepository for SqliteTeamRepository {
         }
         if let Some(ref folder_id) = params.folder_id {
             query = query.bind(folder_id);
+        }
+        if let Some(ref permission_policy) = params.permission_policy {
+            query = query.bind(permission_policy);
         }
         query = query.bind(now_ms());
         query = query.bind(user_id);

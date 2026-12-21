@@ -171,6 +171,13 @@ pub struct RenameTeamRequest {
     pub name: String,
 }
 
+/// Request body for `PATCH /api/teams/:id/permission-policy`: the team's
+/// permission policy, which can be changed after creation.
+#[derive(Debug, Deserialize)]
+pub struct SetTeamPermissionPolicyRequest {
+    pub permission_policy: TeamPermissionPolicy,
+}
+
 // ---------------------------------------------------------------------------
 // B. Agent management — Request DTOs
 // ---------------------------------------------------------------------------

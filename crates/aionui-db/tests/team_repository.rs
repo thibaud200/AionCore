@@ -1246,3 +1246,40 @@ async fn the_member_modes_before_start_choice_round_trips() {
     assert!(on.member_modes_before_start);
     assert!(!off.member_modes_before_start);
 }
+
+#[tokio::test]
+async fn the_permission_policy_can_be_updated_after_creation() {
+    let (repo, _db) = repo().await;
+    let mut team = make_team("team-policy", "Policy");
+    team.permission_policy = Some("read_only".to_owned());
+    repo.create_team(&team).await.unwrap();
+
+    repo.update_team(
+        DEFAULT_USER_ID,
+        "team-policy",
+        &UpdateTeamParams {
+            permission_policy: Some("full_access".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let stored = repo.get_team(DEFAULT_USER_ID, "team-policy").await.unwrap().unwrap();
+    assert_eq!(stored.permission_policy.as_deref(), Some("full_access"));
+    assert_eq!(stored.name, "Policy");
+
+    // An update that leaves the policy out keeps it.
+    repo.update_team(
+        DEFAULT_USER_ID,
+        "team-policy",
+        &UpdateTeamParams {
+            name: Some("Renamed".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let stored = repo.get_team(DEFAULT_USER_ID, "team-policy").await.unwrap().unwrap();
+    assert_eq!(stored.permission_policy.as_deref(), Some("full_access"));
+    assert_eq!(stored.name, "Renamed");
+}

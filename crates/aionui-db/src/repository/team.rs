@@ -30,6 +30,8 @@ pub struct UpdateTeamParams {
     /// Project binding (project-bind side branch); `Some` sets the column.
     pub project_id: Option<String>,
     pub folder_id: Option<String>,
+    /// Team permission policy (`read_only` / `full_access`); `Some` sets the column.
+    pub permission_policy: Option<String>,
 }
 
 /// Parameters for updating a task record.

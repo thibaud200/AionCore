@@ -977,6 +977,82 @@ impl TeamSessionService {
         Ok(())
     }
 
+    /// Change a team's permission policy after creation (read-only <-> full
+    /// access). Refused while a member is working, so no turn is cut short.
+    ///
+    /// The policy is stamped into each member at attach and the live session
+    /// holds the team it was built from, so the change re-stamps every member
+    /// (policy + start mode), stops the session and the member processes, and
+    /// brings a fresh session back up when one was live. Members restart under
+    /// the new policy on their next attach.
+    pub async fn set_permission_policy(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        policy: TeamPermissionPolicy,
+    ) -> Result<TeamResponse, TeamError> {
+        let lock = self
+            .add_agent_locks
+            .entry(team_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let guard = lock.lock().await;
+        let row = self.load_owned_team_row(user_id, team_id).await?;
+        let mut team = Team::from_row(&row)?;
+        if team.permission_policy == policy {
+            return self.build_team_response(user_id, &team).await;
+        }
+
+        let live_session = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session));
+        if let Some(session) = &live_session {
+            for agent in &team.agents {
+                if session.work_coordinator().active_batch_id(&agent.slot_id).is_some() {
+                    return Err(TeamError::MemberBusy {
+                        team_id: team_id.to_owned(),
+                        slot_id: agent.slot_id.clone(),
+                        conversation_id: agent.conversation_id.clone(),
+                    });
+                }
+            }
+        }
+
+        self.repo
+            .update_team(
+                user_id,
+                team_id,
+                &UpdateTeamParams {
+                    permission_policy: Some(policy.as_str().to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        team.permission_policy = policy;
+        let team_mode = row.session_mode.as_deref().filter(|mode| !mode.trim().is_empty());
+        for agent in &team.agents {
+            self.provisioner()
+                .reseed_member_permission(user_id, agent, policy, team_mode)
+                .await?;
+        }
+        self.stop_team_runtime_and_agents(team_id, &team, AgentKillReason::TeamMcpRebuild)
+            .await;
+        drop(guard);
+
+        info!(
+            team_id,
+            permission_policy = policy.as_str(),
+            members = team.agents.len(),
+            restarted_session = live_session.is_some(),
+            "Team permission policy changed"
+        );
+        if live_session.is_some()
+            && let Err(error) = self.ensure_session_inner(team_id, Some(user_id)).await
+        {
+            warn!(team_id, error = %error, "team session did not come back after a permission policy change");
+        }
+        self.broadcast_team_list_changed(user_id, team_id, "permission_policy_changed");
+        self.build_team_response(user_id, &team).await
+    }
+
     pub async fn add_agent(
         &self,
         user_id: &str,
@@ -5691,6 +5767,116 @@ mod tests {
             .await
             .unwrap();
         (svc, repo, conv_repo, created)
+    }
+
+    async fn stored_policy(repo: &FullMockTeamRepo, team_id: &str) -> TeamPermissionPolicy {
+        let row = repo.get_team("user-test", team_id).await.unwrap().unwrap();
+        Team::from_row(&row).unwrap().permission_policy
+    }
+
+    #[tokio::test]
+    async fn a_teams_permission_policy_can_be_changed_after_creation_both_ways() {
+        let (svc, repo, conv_repo, created) = claude_and_codex_team(false, false).await;
+        let lead = member(&created, "claude").clone();
+        let codex = member(&created, "codex").clone();
+        let full_access_codex_mode = conv_repo.get_extra(&codex.conversation_id).unwrap()["session_mode"].clone();
+        assert_ne!(full_access_codex_mode, "read-only");
+
+        // Full access -> read-only: every member is re-stamped read-only, with
+        // its backend's read-only mode, and the mode locks as at creation.
+        let response = svc
+            .set_permission_policy("user-test", &created.id, TeamPermissionPolicy::ReadOnly)
+            .await
+            .unwrap();
+        assert_eq!(response.permission_policy, TeamPermissionPolicy::ReadOnly);
+        assert_eq!(stored_policy(&repo, &created.id).await, TeamPermissionPolicy::ReadOnly);
+        let codex_extra = conv_repo.get_extra(&codex.conversation_id).unwrap();
+        assert_eq!(codex_extra["team_permission_policy"], "read_only");
+        assert_eq!(codex_extra["session_mode"], "read-only");
+        assert_eq!(
+            conv_repo.get_extra(&lead.conversation_id).unwrap()["team_permission_policy"],
+            "read_only"
+        );
+        let err = svc
+            .set_conversation_config_option(
+                "user-test",
+                &created.id,
+                &codex.conversation_id,
+                "mode",
+                SetConfigOptionRequest {
+                    value: "auto".to_owned(),
+                },
+            )
+            .await
+            .expect_err("a read-only team locks its members' mode");
+        assert!(
+            matches!(&err, TeamError::InvalidRequest(message) if message == READ_ONLY_TEAM_MODE_LOCKED),
+            "{err:?}"
+        );
+
+        // Read-only -> full access: the members get back the mode a full-access
+        // member is created with.
+        let response = svc
+            .set_permission_policy("user-test", &created.id, TeamPermissionPolicy::FullAccess)
+            .await
+            .unwrap();
+        assert_eq!(response.permission_policy, TeamPermissionPolicy::FullAccess);
+        assert_eq!(
+            stored_policy(&repo, &created.id).await,
+            TeamPermissionPolicy::FullAccess
+        );
+        let codex_extra = conv_repo.get_extra(&codex.conversation_id).unwrap();
+        assert_eq!(codex_extra["team_permission_policy"], "full_access");
+        assert_eq!(codex_extra["session_mode"], full_access_codex_mode);
+        let lead_extra = conv_repo.get_extra(&lead.conversation_id).unwrap();
+        assert_eq!(lead_extra["team_permission_policy"], "full_access");
+        assert_eq!(lead_extra["session_mode"], "bypassPermissions");
+    }
+
+    #[tokio::test]
+    async fn a_read_only_member_stays_read_only_when_its_team_becomes_full_access_again() {
+        let (svc, _repo, conv_repo, created) = claude_and_codex_team(true, true).await;
+        let codex = member(&created, "codex").clone();
+        for policy in [TeamPermissionPolicy::ReadOnly, TeamPermissionPolicy::FullAccess] {
+            svc.set_permission_policy("user-test", &created.id, policy)
+                .await
+                .unwrap();
+        }
+        let codex_extra = conv_repo.get_extra(&codex.conversation_id).unwrap();
+        assert_eq!(codex_extra["team_permission_policy"], "read_only");
+        assert_eq!(codex_extra["session_mode"], "read-only");
+    }
+
+    #[tokio::test]
+    async fn setting_the_same_permission_policy_changes_nothing() {
+        let (svc, repo, conv_repo, created) = claude_and_codex_team(false, false).await;
+        let codex = member(&created, "codex").clone();
+        let before = conv_repo.get_extra(&codex.conversation_id).unwrap();
+        let response = svc
+            .set_permission_policy("user-test", &created.id, TeamPermissionPolicy::FullAccess)
+            .await
+            .unwrap();
+        assert_eq!(response.permission_policy, TeamPermissionPolicy::FullAccess);
+        assert_eq!(
+            stored_policy(&repo, &created.id).await,
+            TeamPermissionPolicy::FullAccess
+        );
+        assert_eq!(conv_repo.get_extra(&codex.conversation_id).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn changing_the_permission_policy_of_an_unknown_or_foreign_team_is_refused() {
+        let (svc, _repo, _conv_repo, created) = claude_and_codex_team(false, false).await;
+        let err = svc
+            .set_permission_policy("user-test", "missing-team", TeamPermissionPolicy::ReadOnly)
+            .await
+            .expect_err("unknown team");
+        assert!(matches!(err, TeamError::TeamNotFound(_)), "{err:?}");
+        let err = svc
+            .set_permission_policy("someone-else", &created.id, TeamPermissionPolicy::ReadOnly)
+            .await
+            .expect_err("another user's team");
+        assert!(matches!(err, TeamError::TeamNotFound(_)), "{err:?}");
     }
 
     fn member<'a>(team: &'a TeamResponse, backend: &str) -> &'a TeamAgentResponse {

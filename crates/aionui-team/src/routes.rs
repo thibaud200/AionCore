@@ -13,9 +13,9 @@ use aionui_api_types::{
     AddAgentRequest, ApiResponse, CancelTeamChildTurnRequest, CancelTeamRunRequest, CreateTeamRequest,
     GetConfigOptionsResponse, InterruptTeamAgentRequest, PauseTeamSlotRequest, RenameAgentRequest, RenameTeamRequest,
     SendAgentMessageRequest, SendTeamMessageRequest, SetConfigOptionRequest, SetConfigOptionResponse, SetModeRequest,
-    SetModelRequest, TeamActivityPageResponse, TeamAgentResponse, TeamContextResetAvailability,
-    TeamContextResetResponse, TeamInterruptAgentResponse, TeamListResponse, TeamMailboxMessageResponse, TeamResponse,
-    TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse,
+    SetModelRequest, SetTeamPermissionPolicyRequest, TeamActivityPageResponse, TeamAgentResponse,
+    TeamContextResetAvailability, TeamContextResetResponse, TeamInterruptAgentResponse, TeamListResponse,
+    TeamMailboxMessageResponse, TeamResponse, TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
@@ -185,6 +185,10 @@ pub fn team_routes(state: TeamRouterState) -> Router {
         .route("/api/teams/{id}/tasks", get(list_tasks))
         .route("/api/teams/{id}/activity", get(list_activity))
         .route("/api/teams/{id}/name", axum::routing::patch(rename_team))
+        .route(
+            "/api/teams/{id}/permission-policy",
+            axum::routing::patch(set_permission_policy),
+        )
         .route("/api/teams/{id}/agents", post(add_agent))
         .route("/api/teams/{id}/agents/{slot_id}", axum::routing::delete(remove_agent))
         .route(
@@ -391,6 +395,20 @@ async fn rename_team(
     let Json(req) = body.map_err(ApiError::from)?;
     state.service.rename_team(&user.id, &id, &req.name).await?;
     Ok(Json(ApiResponse::success()))
+}
+
+async fn set_permission_policy(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Result<Json<SetTeamPermissionPolicyRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<TeamResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let team = state
+        .service
+        .set_permission_policy(&user.id, &id, req.permission_policy)
+        .await?;
+    Ok(Json(ApiResponse::ok(team)))
 }
 
 #[derive(serde::Deserialize)]
