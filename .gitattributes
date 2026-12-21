@@ -1,2 +1,5 @@
 *.sh text eol=lf
 *.ps1 text eol=crlf
+# Built-in skills are embedded and parsed as Markdown front matter (`---\n`);
+# keep them LF on every checkout so Windows builds embed the same bytes.
+crates/aionui-app/assets/builtin-skills/** text eol=lf
