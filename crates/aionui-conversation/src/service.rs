@@ -2489,6 +2489,42 @@ impl ConversationService {
         Ok(())
     }
 
+    /// The mode a conversation starts with: the runtime selection its last
+    /// switch saved, else the `session_mode` seed in its extra.
+    pub async fn saved_session_mode(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<String>, ConversationError> {
+        let row = self
+            .conversation_repo
+            .get(user_id, conversation_id)
+            .await?
+            .ok_or_else(|| ConversationError::NotFound {
+                id: conversation_id.to_owned(),
+            })?;
+        let runtime_state = self
+            .acp_session_repo
+            .load_runtime_state_for_user(user_id, conversation_id)
+            .await
+            .map_err(|e| ConversationError::internal(format!("Failed to load runtime mode state: {e}")))?;
+        let selected = runtime_state
+            .and_then(|state| state.config_selections_json)
+            .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
+            .and_then(|selections| selections.get("mode").cloned());
+        let seed = || {
+            serde_json::from_str::<serde_json::Value>(&row.extra)
+                .ok()?
+                .get("session_mode")?
+                .as_str()
+                .map(str::to_owned)
+        };
+        Ok(selected
+            .or_else(seed)
+            .map(|mode| mode.trim().to_owned())
+            .filter(|mode| !mode.is_empty()))
+    }
+
     pub async fn save_acp_runtime_mode(
         &self,
         user_id: &str,

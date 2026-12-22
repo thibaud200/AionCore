@@ -33,6 +33,7 @@ use crate::ports::{
 use crate::prompt_dump::{TeamPromptDumpConfig, TeamWakePromptDump, dump_team_wake_prompt};
 use crate::prompts::{
     build_lead_prompt_for_transport, build_teammate_prompt_for_transport, build_wake_payload, read_only_team_notice,
+    review_only_member_notice, review_only_members_note,
 };
 use crate::provisioning::PersistSpawnedAgentRequest;
 use crate::scheduler::{TeammateManager, normalize_name};
@@ -503,6 +504,13 @@ impl TeamSession {
                         if self.team.permission_policy.is_read_only() {
                             let notice = read_only_team_notice(agent.role, &agent.backend, tool_transport);
                             format!("{role_prompt}\n\n{notice}\n\n{wake_body}")
+                        } else if agent.read_only {
+                            let notice = review_only_member_notice(&agent.backend, tool_transport);
+                            format!("{role_prompt}\n\n{notice}\n\n{wake_body}")
+                        } else if agent.role == TeammateRole::Lead
+                            && let Some(note) = review_only_members_note(&self.scheduler.list_agents().await)
+                        {
+                            format!("{role_prompt}\n\n{note}\n\n{wake_body}")
                         } else {
                             format!("{role_prompt}\n\n{wake_body}")
                         }
@@ -1878,6 +1886,10 @@ impl TeamSession {
         self.scheduler.update_agent_model(slot_id, model).await
     }
 
+    pub async fn update_agent_read_only(&self, slot_id: &str, read_only: bool) -> Result<(), TeamError> {
+        self.scheduler.update_agent_read_only(slot_id, read_only).await
+    }
+
     /// Spawn a new teammate at the Lead's request (backing of `team_spawn_agent`).
     ///
     /// Validation chain mirrors the assistant-first team contract:
@@ -2806,6 +2818,7 @@ mod tests {
                     status: None,
                     conversation_type: None,
                     cli_path: None,
+                    read_only: false,
                 },
                 TeamAgent {
                     slot_id: "worker-1".into(),
@@ -2818,12 +2831,14 @@ mod tests {
                     status: None,
                     conversation_type: None,
                     cli_path: None,
+                    read_only: false,
                 },
             ],
             lead_agent_id: Some("lead-1".into()),
             created_at: 1000,
             updated_at: 1000,
             permission_policy: aionui_api_types::TeamPermissionPolicy::FullAccess,
+            member_modes_before_start: false,
         }
     }
 
@@ -3084,6 +3099,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            read_only: false,
         };
         session.add_agent(&new_agent).await;
 

@@ -256,7 +256,8 @@ fn is_valid_env_key(key: &str) -> bool {
     chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
-#[cfg(test)]
+// Every test here drives a `#!/bin/sh` fake shell, so the module is Unix-only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::ffi::OsStr;

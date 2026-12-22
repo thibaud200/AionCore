@@ -55,6 +55,17 @@ struct NewAgentProvisioning {
     workspace: Option<String>,
     session_mode: Option<String>,
     permission_policy: TeamPermissionPolicy,
+    read_only: bool,
+}
+
+/// The policy a member runs under: a review-only member is read-only even in
+/// a full-access team.
+pub(crate) fn member_policy(team_policy: TeamPermissionPolicy, review_only: bool) -> TeamPermissionPolicy {
+    if review_only {
+        TeamPermissionPolicy::ReadOnly
+    } else {
+        team_policy
+    }
 }
 
 pub(crate) struct PersistSpawnedAgentRequest {
@@ -119,6 +130,11 @@ pub trait TeamConversationProvisioningPort: Send + Sync {
     }
 
     async fn save_acp_runtime_mode(&self, conversation_id: &str, mode: &str) -> Result<(), TeamError>;
+
+    /// The mode a member conversation starts with, read while it is not running.
+    async fn saved_session_mode(&self, _conversation_id: &str) -> Result<Option<String>, TeamError> {
+        Ok(None)
+    }
 
     async fn get_config_options(&self, conversation_id: &str) -> Result<GetConfigOptionsResponse, TeamError>;
 
@@ -289,7 +305,7 @@ impl TeamAgentProvisioner {
                 leader_assistant_id.as_deref(),
                 shared_workspace,
                 None,
-                permission_policy,
+                member_policy(permission_policy, leader_input.read_only),
                 Some(&leader_mcp_selection),
             )
             .await?;
@@ -319,6 +335,7 @@ impl TeamAgentProvisioner {
             status: None,
             conversation_type: None,
             cli_path: None,
+            read_only: leader_input.read_only,
         });
 
         for (input, role) in inputs
@@ -346,7 +363,7 @@ impl TeamAgentProvisioner {
                     assistant_id.as_deref(),
                     Some(&team_workspace),
                     None,
-                    permission_policy,
+                    member_policy(permission_policy, input.read_only),
                     Some(&mcp_selection),
                 )
                 .await?;
@@ -361,6 +378,7 @@ impl TeamAgentProvisioner {
                 status: None,
                 conversation_type: None,
                 cli_path: None,
+                read_only: input.read_only,
             });
         }
 
@@ -419,6 +437,7 @@ impl TeamAgentProvisioner {
                     workspace: Some(workspace),
                     session_mode: row.session_mode.clone(),
                     permission_policy: TeamPermissionPolicy::from_stored(row.permission_policy.as_deref()),
+                    read_only: false,
                 },
                 Some(&mcp_selection),
             )
@@ -480,6 +499,7 @@ impl TeamAgentProvisioner {
                     workspace: Some(workspace),
                     session_mode: row.session_mode.clone(),
                     permission_policy: TeamPermissionPolicy::from_stored(row.permission_policy.as_deref()),
+                    read_only: false,
                 },
                 Some(&mcp_selection),
             )
@@ -525,7 +545,9 @@ impl TeamAgentProvisioner {
             .await?;
         // Re-stamped on every attach from the team (the caller's session holds
         // it; it never changes after creation) rather than trusting the member's
-        // stored extra: a rebuilt member comes back under the team's policy.
+        // stored extra: a rebuilt member comes back under the team's policy,
+        // or the read-only one when it is a review-only member.
+        let permission_policy = member_policy(permission_policy, agent.read_only);
         match transport {
             TeamToolTransport::Mcp => {
                 self.write_team_mcp_runtime_config(
@@ -711,6 +733,40 @@ impl TeamAgentProvisioner {
             })
     }
 
+    /// Re-stamp a member's permission policy and start mode after its team's
+    /// policy changed, so its next attach comes up under the new policy. The
+    /// start mode is the one a member gets at creation under that policy: its
+    /// backend's read-only mode, or the team's mode (full-auto by default).
+    pub(crate) async fn reseed_member_permission(
+        &self,
+        user_id: &str,
+        agent: &TeamAgent,
+        team_policy: TeamPermissionPolicy,
+        team_mode: Option<&str>,
+    ) -> Result<(), TeamError> {
+        let policy = member_policy(team_policy, agent.read_only);
+        let cli_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, &agent.backend).await?;
+        let agent_type = agent_type_for_backend(cli_metadata.as_ref(), &agent.backend)?;
+        let mode = if policy.is_read_only() {
+            team_session_mode_for_backend(&agent.backend, agent_type, cli_metadata.as_ref(), policy)
+        } else {
+            inherited_team_mode_for_backend(team_mode, &agent.backend, agent_type, cli_metadata.as_ref())
+        };
+        self.conversation_port
+            .patch_runtime_config(
+                &agent.conversation_id,
+                serde_json::json!({ "team_permission_policy": policy.as_str() }),
+            )
+            .await
+            .map_err(|e| {
+                TeamError::InvalidRequest(format!(
+                    "failed to persist permission policy for {}: {e}",
+                    agent.slot_id
+                ))
+            })?;
+        self.update_session_mode_seed(agent, &mode).await
+    }
+
     pub(crate) async fn update_session_mode_seed(&self, agent: &TeamAgent, mode: &str) -> Result<(), TeamError> {
         self.conversation_port
             .patch_runtime_config(&agent.conversation_id, serde_json::json!({ "session_mode": mode }))
@@ -744,7 +800,7 @@ impl TeamAgentProvisioner {
                 input.assistant_id.as_deref(),
                 input.workspace.as_deref(),
                 input.session_mode.as_deref(),
-                input.permission_policy,
+                member_policy(input.permission_policy, input.read_only),
                 mcp_selection,
             )
             .await?;
@@ -759,6 +815,7 @@ impl TeamAgentProvisioner {
             status: None,
             conversation_type: None,
             cli_path: None,
+            read_only: input.read_only,
         })
     }
 
@@ -1481,6 +1538,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            read_only: false,
         }
     }
 
@@ -1750,6 +1808,7 @@ mod tests {
             model: "test-model".into(),
             assistant_id: Some("assistant-1".into()),
             conversation_id: None,
+            read_only: false,
         }];
 
         let error = match provisioner

@@ -68,6 +68,7 @@ impl ITeamRepository for MockTeamRepo {
             project_id: None,
             folder_id: None,
             permission_policy: None,
+            member_modes_before_start: false,
         }))
     }
     async fn update_team(&self, _user_id: &str, _id: &str, _p: &UpdateTeamParams) -> Result<(), DbError> {
@@ -693,6 +694,9 @@ pub(crate) mod workspace_harness {
             if let Some(ref session_mode) = params.session_mode {
                 team.session_mode = Some(session_mode.clone());
             }
+            if let Some(ref permission_policy) = params.permission_policy {
+                team.permission_policy = Some(permission_policy.clone());
+            }
             team.updated_at = now_ms();
             Ok(())
         }
@@ -1131,6 +1135,17 @@ pub(crate) mod workspace_harness {
         async fn save_acp_runtime_mode(&self, conversation_id: &str, mode: &str) -> Result<(), TeamError> {
             self.patch_runtime_config(conversation_id, serde_json::json!({ "session_mode": mode }))
                 .await
+        }
+
+        async fn saved_session_mode(&self, conversation_id: &str) -> Result<Option<String>, TeamError> {
+            let extra = self
+                .repo
+                .get_extra(conversation_id)
+                .ok_or_else(|| TeamError::AgentNotFound(conversation_id.to_owned()))?;
+            Ok(extra
+                .get("session_mode")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned))
         }
 
         async fn get_config_options(&self, conversation_id: &str) -> Result<GetConfigOptionsResponse, TeamError> {
@@ -1809,9 +1824,11 @@ pub(crate) mod workspace_harness {
                 model: "claude".into(),
                 assistant_id: None,
                 conversation_id: None,
+                read_only: false,
             }],
             workspace: None,
             permission_policy: None,
+            member_modes_before_start: false,
         }
     }
 }

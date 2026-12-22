@@ -85,4 +85,14 @@ impl TeammateManager {
         debug!(team_id = %self.team_id, slot_id, model, "agent model updated");
         Ok(())
     }
+
+    pub async fn update_agent_read_only(&self, slot_id: &str, read_only: bool) -> Result<(), TeamError> {
+        let mut slots = self.slots.lock().await;
+        let slot = slots
+            .get_mut(slot_id)
+            .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
+        slot.agent.read_only = read_only;
+        debug!(team_id = %self.team_id, slot_id, read_only, "agent read-only flag updated");
+        Ok(())
+    }
 }

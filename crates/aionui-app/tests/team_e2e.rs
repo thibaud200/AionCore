@@ -537,6 +537,13 @@ async fn team_api_rejects_cross_user_access() {
             &other_csrf,
         ),
         json_with_token(
+            "PATCH",
+            &format!("/api/teams/{team_id}/permission-policy"),
+            json!({ "permission_policy": "full_access" }),
+            &other_token,
+            &other_csrf,
+        ),
+        json_with_token(
             "POST",
             &format!("/api/teams/{team_id}/messages"),
             json!({ "content": "Nope" }),
@@ -960,6 +967,125 @@ async fn tr4_rename_nonexistent_returns_404() {
     );
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+// TP-1: The team's permission policy changes after creation, both ways
+#[tokio::test]
+async fn tp1_permission_policy_changes_after_creation() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+
+    let data = create_team(&mut app, &services, &token, &csrf).await;
+    let team_id = data["id"].as_str().unwrap();
+    let initial = data["permission_policy"].as_str().unwrap().to_owned();
+    let other = if initial == "read_only" {
+        "full_access"
+    } else {
+        "read_only"
+    };
+
+    for policy in [other, initial.as_str()] {
+        let req = json_with_token(
+            "PATCH",
+            &format!("/api/teams/{team_id}/permission-policy"),
+            json!({ "permission_policy": policy }),
+            &token,
+            &csrf,
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["data"]["permission_policy"], policy);
+
+        let req = get_with_token(&format!("/api/teams/{team_id}"), &token);
+        let json = body_json(app.clone().oneshot(req).await.unwrap()).await;
+        assert_eq!(json["data"]["permission_policy"], policy);
+    }
+}
+
+// TP-2: An unknown permission policy is refused and changes nothing
+#[tokio::test]
+async fn tp2_unknown_permission_policy_returns_400() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+
+    let data = create_team(&mut app, &services, &token, &csrf).await;
+    let team_id = data["id"].as_str().unwrap();
+    let initial = data["permission_policy"].clone();
+
+    for body in [json!({ "permission_policy": "yolo" }), json!({})] {
+        let req = json_with_token(
+            "PATCH",
+            &format!("/api/teams/{team_id}/permission-policy"),
+            body,
+            &token,
+            &csrf,
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(resp).await["code"], "BAD_REQUEST");
+    }
+
+    let req = get_with_token(&format!("/api/teams/{team_id}"), &token);
+    let json = body_json(app.oneshot(req).await.unwrap()).await;
+    assert_eq!(json["data"]["permission_policy"], initial);
+}
+
+// TP-3: Changing the permission policy of a nonexistent team returns 404
+#[tokio::test]
+async fn tp3_permission_policy_of_nonexistent_team_returns_404() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+
+    let req = json_with_token(
+        "PATCH",
+        "/api/teams/nonexistent/permission-policy",
+        json!({ "permission_policy": "full_access" }),
+        &token,
+        &csrf,
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+// TP-4: Changing the permission policy needs a session and a CSRF token
+#[tokio::test]
+async fn tp4_permission_policy_change_requires_auth_and_csrf() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+    let data = create_team(&mut app, &services, &token, &csrf).await;
+    let team_id = data["id"].as_str().unwrap();
+    let initial = data["permission_policy"].clone();
+
+    let req = axum::http::Request::builder()
+        .method("PATCH")
+        .uri(format!("/api/teams/{team_id}/permission-policy"))
+        .header("content-type", "application/json")
+        .header("x-csrf-token", &csrf)
+        .header("cookie", format!("aionui-csrf-token={csrf}"))
+        .body(axum::body::Body::from(
+            json!({ "permission_policy": "full_access" }).to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(resp).await["code"], "UNAUTHORIZED");
+
+    let req = axum::http::Request::builder()
+        .method("PATCH")
+        .uri(format!("/api/teams/{team_id}/permission-policy"))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(axum::body::Body::from(
+            json!({ "permission_policy": "full_access" }).to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(resp).await["code"], "CSRF_INVALID");
+
+    let req = get_with_token(&format!("/api/teams/{team_id}"), &token);
+    let json = body_json(app.oneshot(req).await.unwrap()).await;
+    assert_eq!(json["data"]["permission_policy"], initial);
 }
 
 // ===========================================================================

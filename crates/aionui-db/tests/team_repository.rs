@@ -49,6 +49,7 @@ fn make_team_for_user(id: &str, user_id: &str, name: &str) -> TeamRow {
         project_id: None,
         folder_id: None,
         permission_policy: None,
+        member_modes_before_start: false,
     }
 }
 
@@ -1228,4 +1229,57 @@ async fn list_tasks_by_ids_enforces_owner_isolation() {
     // User B asks for the same team/id -> nothing leaks.
     let rows = repo.list_tasks_by_ids("user-b", "t1", &["k1".into()]).await.unwrap();
     assert!(rows.is_empty());
+}
+
+#[tokio::test]
+async fn the_member_modes_before_start_choice_round_trips() {
+    let (repo, _db) = repo().await;
+    let mut allowed = make_team("team-modes-on", "Modes On");
+    allowed.member_modes_before_start = true;
+    repo.create_team(&allowed).await.unwrap();
+    repo.create_team(&make_team("team-modes-off", "Modes Off"))
+        .await
+        .unwrap();
+
+    let on = repo.get_team(DEFAULT_USER_ID, "team-modes-on").await.unwrap().unwrap();
+    let off = repo.get_team(DEFAULT_USER_ID, "team-modes-off").await.unwrap().unwrap();
+    assert!(on.member_modes_before_start);
+    assert!(!off.member_modes_before_start);
+}
+
+#[tokio::test]
+async fn the_permission_policy_can_be_updated_after_creation() {
+    let (repo, _db) = repo().await;
+    let mut team = make_team("team-policy", "Policy");
+    team.permission_policy = Some("read_only".to_owned());
+    repo.create_team(&team).await.unwrap();
+
+    repo.update_team(
+        DEFAULT_USER_ID,
+        "team-policy",
+        &UpdateTeamParams {
+            permission_policy: Some("full_access".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let stored = repo.get_team(DEFAULT_USER_ID, "team-policy").await.unwrap().unwrap();
+    assert_eq!(stored.permission_policy.as_deref(), Some("full_access"));
+    assert_eq!(stored.name, "Policy");
+
+    // An update that leaves the policy out keeps it.
+    repo.update_team(
+        DEFAULT_USER_ID,
+        "team-policy",
+        &UpdateTeamParams {
+            name: Some("Renamed".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let stored = repo.get_team(DEFAULT_USER_ID, "team-policy").await.unwrap().unwrap();
+    assert_eq!(stored.permission_policy.as_deref(), Some("full_access"));
+    assert_eq!(stored.name, "Renamed");
 }

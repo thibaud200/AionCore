@@ -290,6 +290,7 @@ mod tests {
             status: Some(TeammateStatus::Idle),
             conversation_type: None,
             cli_path: None,
+            read_only: false,
         };
         emitter.broadcast_agent_spawned(&agent);
 
@@ -318,6 +319,7 @@ mod tests {
             status: Some(TeammateStatus::Idle),
             conversation_type: None,
             cli_path: None,
+            read_only: false,
         };
 
         emitter.broadcast_agent_runtime_status(&agent, TeamAgentRuntimeStatus::Ready, None);

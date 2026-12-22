@@ -23,8 +23,8 @@ impl ITeamRepository for SqliteTeamRepository {
 
     async fn create_team(&self, row: &TeamRow) -> Result<(), DbError> {
         sqlx::query(
-            "INSERT INTO teams (id, user_id, name, workspace, workspace_mode, agents, lead_agent_id, session_mode, permission_policy, agents_version, created_at, updated_at, project_id, folder_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO teams (id, user_id, name, workspace, workspace_mode, agents, lead_agent_id, session_mode, permission_policy, member_modes_before_start, agents_version, created_at, updated_at, project_id, folder_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row.id)
         .bind(&row.user_id)
@@ -35,6 +35,7 @@ impl ITeamRepository for SqliteTeamRepository {
         .bind(&row.lead_agent_id)
         .bind(&row.session_mode)
         .bind(&row.permission_policy)
+        .bind(row.member_modes_before_start)
         .bind(&row.agents_version)
         .bind(row.created_at)
         .bind(row.updated_at)
@@ -104,6 +105,9 @@ impl ITeamRepository for SqliteTeamRepository {
         if params.folder_id.is_some() {
             set_clauses.push("folder_id = ?");
         }
+        if params.permission_policy.is_some() {
+            set_clauses.push("permission_policy = ?");
+        }
 
         if set_clauses.is_empty() {
             return Ok(());
@@ -136,6 +140,9 @@ impl ITeamRepository for SqliteTeamRepository {
         }
         if let Some(ref folder_id) = params.folder_id {
             query = query.bind(folder_id);
+        }
+        if let Some(ref permission_policy) = params.permission_policy {
+            query = query.bind(permission_policy);
         }
         query = query.bind(now_ms());
         query = query.bind(user_id);

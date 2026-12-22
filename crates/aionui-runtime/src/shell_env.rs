@@ -484,7 +484,8 @@ mod tests {
         );
         let nvm_bins: Vec<_> = bins
             .iter()
-            .filter(|p| p.to_string_lossy().contains(".nvm/versions/node/"))
+            // A path prefix, not a `/` substring: Windows joins with `\`.
+            .filter(|p| p.starts_with(home.join(".nvm").join("versions").join("node")))
             .collect();
         assert_eq!(nvm_bins.len(), 2);
         assert!(

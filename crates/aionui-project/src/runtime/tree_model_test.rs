@@ -231,6 +231,7 @@ async fn apply_synthesizes_rename_for_same_inode() {
     std::fs::rename(dir.path().join("old.txt"), dir.path().join("new.txt")).unwrap();
 
     let delta = tree.apply(c.as_str(), Hint::All).await.unwrap().expect("changes");
+    #[cfg(unix)]
     assert_eq!(
         delta.changes,
         vec![Change::Renamed {
@@ -238,6 +239,25 @@ async fn apply_synthesizes_rename_for_same_inode() {
             to: "new.txt".to_owned()
         }]
     );
+    // Without a stable inode (`inode_of` is 0 off Unix) a rename falls back to
+    // removed + added, as `TreeModel::apply` documents.
+    #[cfg(not(unix))]
+    {
+        let mut changes = delta.changes;
+        changes.sort_by_key(|c| format!("{c:?}"));
+        assert_eq!(
+            changes,
+            vec![
+                Change::Added {
+                    name: "new.txt".to_owned(),
+                    kind: Kind::File
+                },
+                Change::Removed {
+                    name: "old.txt".to_owned()
+                },
+            ]
+        );
+    }
 }
 
 #[tokio::test]

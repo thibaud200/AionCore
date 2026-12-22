@@ -1429,8 +1429,15 @@ async fn skill_batch_import_reports_partial_failures_without_rolling_back_succes
         .await
         .unwrap()
         .expect("imported skill row should exist for the importing user");
+    // Path components, not a `/`-joined string: Windows separates with `\`.
+    let alpha_components: Vec<_> = std::path::Path::new(&alpha_row.path)
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
     assert!(
-        alpha_row.path.contains("/skills/users/"),
+        alpha_components
+            .windows(2)
+            .any(|pair| pair[0] == "skills" && pair[1] == "users"),
         "import must use user-scoped storage: {}",
         alpha_row.path
     );

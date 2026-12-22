@@ -40,12 +40,46 @@ every write: do not try commands that change files, run the project's code or in
 /// in this shape, so the shape is spelled out here. On Windows the JSON is piped
 /// because PowerShell 5.1 strips the quotes of a `--json` argument.
 pub fn read_only_team_notice(role: TeammateRole, backend: &str, transport: TeamToolTransport) -> String {
-    let mut notice = match role {
+    let notice = match role {
         TeammateRole::Lead => {
             format!("{READ_ONLY_TEAM_NOTICE}\n\n{READ_ONLY_LEAD_AGY_HINT}\n\n{READ_ONLY_LEAD_CODEX_HINT}")
         }
         TeammateRole::Teammate => READ_ONLY_TEAM_NOTICE.to_owned(),
     };
+    with_read_only_hints(notice, backend, transport)
+}
+
+/// Sent to a review-only member of a full-access team: the member runs under
+/// the read-only policy while its teammates may edit.
+pub const REVIEW_ONLY_MEMBER_NOTICE: &str = "## Review-only member\n\
+You joined this team as a reviewer. You may read and search the workspace, but editing or writing \
+files and running shell commands are not allowed for you, even if a teammate or the leader asks. \
+Report what you find and the changes you propose as text: teammates who may edit will apply them.";
+
+pub fn review_only_member_notice(backend: &str, transport: TeamToolTransport) -> String {
+    with_read_only_hints(REVIEW_ONLY_MEMBER_NOTICE.to_owned(), backend, transport)
+}
+
+/// Tells the leader of a full-access team which teammates only review, so it
+/// does not hand them work that edits files or runs commands. `None` when no
+/// teammate is review-only.
+pub fn review_only_members_note(members: &[TeamAgent]) -> Option<String> {
+    let reviewers: Vec<String> = members
+        .iter()
+        .filter(|member| member.read_only && member.role == TeammateRole::Teammate)
+        .map(|member| format!("- `{}` ({})", member.name, member.slot_id))
+        .collect();
+    (!reviewers.is_empty()).then(|| {
+        format!(
+            "## Review-only teammates\n\
+These teammates only read and report: their file edits and shell commands are refused. Give them \
+review and verification work, never work that changes files or runs commands.\n{}",
+            reviewers.join("\n")
+        )
+    })
+}
+
+fn with_read_only_hints(mut notice: String, backend: &str, transport: TeamToolTransport) -> String {
     if backend == "codex" {
         notice = format!("{notice}\n\n{READ_ONLY_CODEX_HINT}");
     }
@@ -233,6 +267,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            read_only: false,
         }
     }
 
@@ -248,6 +283,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            read_only: false,
         }
     }
 
@@ -584,5 +620,26 @@ mod tests {
         );
         let teammate = read_only_team_notice(TeammateRole::Teammate, "antigravity", TeamToolTransport::CliAssumed);
         assert!(!teammate.contains(hint), "{teammate}");
+    }
+
+    #[test]
+    fn the_leader_learns_which_teammates_only_review() {
+        let mut reviewer = make_teammate("rev-1", "Codex");
+        reviewer.read_only = true;
+        let worker = make_teammate("worker-1", "Claude");
+        let note = review_only_members_note(&[worker.clone(), reviewer]).expect("a reviewer");
+        assert!(note.contains("## Review-only teammates"), "{note}");
+        assert!(note.contains("- `Codex` (rev-1)"), "{note}");
+        assert!(!note.contains("worker-1"), "{note}");
+        assert_eq!(review_only_members_note(&[worker]), None);
+    }
+
+    #[test]
+    fn a_review_only_member_is_told_it_only_reads() {
+        let notice = review_only_member_notice("codex", TeamToolTransport::Mcp);
+        assert!(notice.starts_with(REVIEW_ONLY_MEMBER_NOTICE), "{notice}");
+        // The same backend hints as a read-only team.
+        assert!(notice.contains(READ_ONLY_CODEX_HINT), "{notice}");
+        assert!(!notice.contains("This team was created read-only"), "{notice}");
     }
 }

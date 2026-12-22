@@ -632,6 +632,14 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
             .map_err(map_conversation_update_error)
     }
 
+    async fn saved_session_mode(&self, conversation_id: &str) -> Result<Option<String>, TeamError> {
+        let user_id = self.require_owner_user_id(conversation_id).await?;
+        self.conversation_service
+            .saved_session_mode(&user_id, conversation_id)
+            .await
+            .map_err(map_conversation_update_error)
+    }
+
     async fn get_config_options(&self, conversation_id: &str) -> Result<GetConfigOptionsResponse, TeamError> {
         let user_id = self.require_owner_user_id(conversation_id).await?;
         self.conversation_service

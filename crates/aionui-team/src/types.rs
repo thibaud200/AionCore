@@ -115,6 +115,10 @@ pub struct TeamAgent {
     pub conversation_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "cliPath")]
     pub cli_path: Option<String>,
+    /// Review-only member: it runs under the read-only policy even in a
+    /// full-access team, and the leader's mode never reaches it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 impl TeamAgent {
@@ -147,6 +151,7 @@ impl TeamAgent {
                     availability: TeamContextResetAvailability::Unsupported,
                 }
             },
+            read_only: self.read_only,
         }
     }
 }
@@ -164,6 +169,8 @@ pub struct Team {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lead_agent_id: Option<String>,
     pub permission_policy: TeamPermissionPolicy,
+    /// See [`aionui_api_types::CreateTeamRequest::member_modes_before_start`].
+    pub member_modes_before_start: bool,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
 }
@@ -296,6 +303,7 @@ impl Team {
             agents,
             lead_agent_id: row.lead_agent_id.clone(),
             permission_policy: TeamPermissionPolicy::from_stored(row.permission_policy.as_deref()),
+            member_modes_before_start: row.member_modes_before_start,
             created_at: row.created_at,
             updated_at: row.updated_at,
         })
@@ -311,6 +319,7 @@ impl Team {
             permission_policy: self.permission_policy,
             created_at: self.created_at,
             updated_at: self.updated_at,
+            member_modes_before_start: self.member_modes_before_start,
         }
     }
 }
@@ -540,6 +549,7 @@ mod tests {
             status: Some(TeammateStatus::Working),
             conversation_type: None,
             cli_path: None,
+            read_only: false,
         };
         let resp = agent.to_response();
         assert_eq!(resp.slot_id, "s1");
@@ -562,6 +572,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            read_only: false,
         };
 
         let resp = agent.to_response_with_icon(Some("/api/assets/logos/ai-major/claude.svg".into()));
@@ -582,6 +593,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            read_only: false,
         };
         let json = serde_json::to_string(&agent).unwrap();
         let parsed: TeamAgent = serde_json::from_str(&json).unwrap();
@@ -601,6 +613,7 @@ mod tests {
             status: Some(TeammateStatus::Idle),
             conversation_type: None,
             cli_path: None,
+            read_only: false,
         };
         let val = serde_json::to_value(&agent).unwrap();
         assert!(val.get("slot_id").is_some());
@@ -645,6 +658,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            read_only: false,
         }])
         .unwrap();
         let row = TeamRow {
@@ -662,6 +676,7 @@ mod tests {
             project_id: None,
             folder_id: None,
             permission_policy: None,
+            member_modes_before_start: false,
         };
         let team = Team::from_row(&row).unwrap();
         assert_eq!(team.id, "t1");
@@ -687,11 +702,13 @@ mod tests {
                 status: Some(TeammateStatus::Idle),
                 conversation_type: None,
                 cli_path: None,
+                read_only: false,
             }],
             lead_agent_id: Some("s1".into()),
             created_at: 1000,
             updated_at: 2000,
             permission_policy: aionui_api_types::TeamPermissionPolicy::FullAccess,
+            member_modes_before_start: false,
         };
         let resp = team.to_response();
         assert_eq!(resp.id, "t1");
@@ -720,6 +737,7 @@ mod tests {
             project_id: None,
             folder_id: None,
             permission_policy: None,
+            member_modes_before_start: false,
         };
         assert!(Team::from_row(&row).is_err());
     }

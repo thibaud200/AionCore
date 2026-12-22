@@ -881,6 +881,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(windows, ignore = "runs a `#!/bin/sh` fake node; Windows needs a real node.exe")]
     #[tokio::test]
     async fn stale_managed_runtime_cache_is_evicted_when_root_is_deleted() {
         let _guard = test_managed_runtime_cache_lock().lock().await;
@@ -906,6 +907,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(windows, ignore = "runs a `#!/bin/sh` fake node; Windows needs a real node.exe")]
     #[tokio::test]
     async fn cached_managed_runtime_emits_ready_after_validation() {
         let _guard = test_managed_runtime_cache_lock().lock().await;

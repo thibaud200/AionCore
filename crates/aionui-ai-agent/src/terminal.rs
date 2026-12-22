@@ -492,13 +492,19 @@ mod tests {
         // process on the machine, which made this test flaky.
         let dir = tempfile::TempDir::new().unwrap();
         let reg = TerminalRegistry::new("conv-t", Some(dir.path().to_path_buf()));
-        let id = reg.create(params("pwd", &[])).await.unwrap();
-        reg.wait_for_exit(&id).await.unwrap();
         // `pwd` prints the resolved path (on macOS temp_dir lives under
         // /var -> /private/var), so compare against the canonicalized full path
         // rather than only the trailing directory name.
-        let canonical = std::fs::canonicalize(dir.path()).unwrap();
-        let expected = canonical.to_str().unwrap();
+        #[cfg(unix)]
+        let (command, expected) = ("pwd", std::fs::canonicalize(dir.path()).unwrap());
+        // On Windows a bare line runs through `cmd /C`, where `pwd` is not a
+        // builtin (a Git Bash `pwd.exe` on PATH prints `/tmp/...`); cmd's own
+        // `cd` prints the working directory as Windows set it.
+        #[cfg(windows)]
+        let (command, expected) = ("cd", dir.path().to_path_buf());
+        let expected = expected.to_str().unwrap();
+        let id = reg.create(params(command, &[])).await.unwrap();
+        reg.wait_for_exit(&id).await.unwrap();
         let snap = wait_for_output_contains(&reg, &id, expected).await;
         assert_eq!(
             snap.output.trim(),

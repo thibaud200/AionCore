@@ -2022,6 +2022,9 @@ fn create_team_temp_workspace_uses_date_partition() {
     assert!(workspace.is_dir());
 }
 
+// Win32 strips trailing spaces from path components, so on Windows
+// `workspace ` opens `workspace` and the path really is available there.
+#[cfg_attr(windows, ignore = "Win32 resolves `dir ` to `dir`: the path exists on Windows")]
 #[tokio::test]
 async fn create_rejects_unavailable_workspace_with_trailing_whitespace_in_request() {
     let (svc, _broadcaster, _repo, _task_mgr) = make_service();

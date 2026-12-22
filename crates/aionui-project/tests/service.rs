@@ -245,7 +245,9 @@ async fn orphan_folder_is_adopted_on_next_create() {
 #[tokio::test]
 async fn create_standard_missing_dir_is_folder_not_found() {
     let (svc, _db) = service().await;
-    let missing = uri_of(std::path::Path::new("/nonexistent-aionui-xyz-8f3a2b1c"));
+    // A missing folder under the temp dir: absolute on every OS (a bare
+    // `/nonexistent…` has no drive on Windows, so it is not a file path there).
+    let missing = uri_of(&std::env::temp_dir().join("nonexistent-aionui-xyz-8f3a2b1c"));
     let err = svc.create_standard("system_default_user", missing).await.unwrap_err();
     assert_eq!(err.code(), "folder_not_found");
 }

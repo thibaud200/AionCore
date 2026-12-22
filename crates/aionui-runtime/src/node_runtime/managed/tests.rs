@@ -218,6 +218,7 @@ async fn persistent_npm_version_failure_still_reports_bundled_resource_invalid()
     );
 }
 
+#[cfg_attr(windows, ignore = "runs a `#!/bin/sh` fake node; Windows needs a real node.exe")]
 #[tokio::test]
 async fn managed_runtime_validation_uses_real_commands() {
     let tmp = tempfile::tempdir().unwrap();
@@ -467,7 +468,10 @@ fn managed_runtime_injects_npm_state_under_runtime_root() {
     std::fs::write(bin.join("npm"), b"").unwrap();
     std::fs::write(bin.join("npx"), b"").unwrap();
 
-    let runtime = runtime_from_root(&root, ResolvedNodeSource::Managed).expect("runtime");
+    // The fixture is the Unix archive layout (`bin/node`): name it, so the
+    // injected npm state is checked on Windows too, whose own layout is `node.exe`.
+    let runtime = runtime_from_root_for_layout(&root, ResolvedNodeSource::Managed, ManagedNodeArchiveLayout::Unix)
+        .expect("runtime");
     let env: std::collections::HashMap<_, _> = runtime
         .npm_command()
         .env
